@@ -2,7 +2,8 @@
 
 This subproject builds the independent `vllm-gr-mlu` distribution. It provides
 an API-v2 provider, canonical single-Trie constraints, and standalone eager
-Beam and suffix KV primitives. **It does not enable GR Beam V1 inference.**
+Beam, Attention and suffix KV primitives. **It does not enable GR Beam V1
+inference.**
 The GR plugin rejects MLU runtime startup before applying any shared patches
 until a base MLU vLLM ABI is validated.
 
@@ -47,11 +48,13 @@ Run the device gate in the vendor image with an MLU device attached:
 python plugins/mlu/tools/validate.py device --ref HEAD --output /tmp/gr-mlu-device
 ```
 
-This gate verifies `cnmon`, then runs constraint, Beam selection and suffix KV
-parity on the installed wheels. Both FP16 and BF16 are checked by default; pass
-`--dtype fp16` or `--dtype bf16` for one declared precision. An unavailable
-MLU or skipped selected test fails the gate. Neither gate is end-to-end Beam
-V1 acceptance.
+This gate verifies `cnmon`, then runs constraint, Beam selection, suffix KV
+and FlashAttention parity on the installed wheels. It also checks two pinned
+Host staging slots and records the presence of MLU kernels without Host
+transfers in a scoped operator trace. Both FP16 and BF16 are checked by default;
+pass `--dtype fp16` or `--dtype bf16` for one declared precision. An unavailable
+MLU, missing vendor FlashAttention or skipped selected test fails the gate.
+Neither gate is end-to-end Beam V1 acceptance.
 
 ## Native runtime smoke (P0)
 
@@ -72,17 +75,16 @@ The probe checks native `mlu` placement on the Worker, records Runner method
 signatures, and requires one eager Prefill followed by enough Decode to return
 three tokens. It excludes the GR general plugin. `native.json` and `cnmon.log`
 are inputs for P0 review, not a completed P0 report: the image and source
-commit are supplied by the caller; paged KV layout, SDK/compiler compatibility,
-stream events, pinned Host staging and no-fallback operator profiling still
-need separate evidence.
+commit are supplied by the caller. Native Runner KV layout and SDK/compiler
+compatibility still need separate evidence. Standalone stream and operator
+traces do not verify the native Executor's receipt lifecycle.
 
 The constraint component accepts contiguous full-vocabulary FP16 or BF16
 logits and `constraint_table_v1`, scores in FP32 over the complete vocabulary,
-and returns int32 IDs and a distinct validity mask. The implementation does
-not explicitly copy logits, prefixes or candidates to Host. P0 still needs to
-verify that the vendor runtime dispatches these operators without host fallback.
-The configured limits of 128 rows and 128
-candidates per row are implementation limits, not validated MLU capacities.
+and returns int32 IDs and a distinct validity mask. The profiled fixed-input
+operator chain does not copy its intermediates to the Host; the full-model
+runtime has not been profiled. The configured limits of 128 rows and 128
+candidates per row remain implementation limits, not a deployment guarantee.
 Stable sort makes local exact ties deterministic, but cross-backend parity at
 the local Top-K cutoff is not required. The legacy Top-K adapter is only a
 compatibility component; it does not enable the legacy Beam API.
@@ -108,10 +110,14 @@ compatibility component; it does not enable the legacy Beam API.
    `VLLM_PLUGINS`). Record MLU model and memory, driver/SDK, Python/compiler
    ABI, Torch/`torch_mlu`, model and tokenizer revisions. Verify stream/event
    completion, host staging, paged KV layout and fixed-logit operators.
-4. **Beam operators (part of P2):** check fixed-width `N=1/2/3` selection
-   against the CPU oracle, including ties, invalid parents, terminal ordering,
-   and repeated-parent suffix KV reorder. These components do not bind native
-   Runner or Attention state yet.
+4. **Eager operators (part of P2):** check fixed-width `N=1/2/3` selection,
+   repeated-parent suffix KV reorder, and GQA Attention against the CPU oracle.
+   The current vendor FlashAttention wheel rejects `block_table` at runtime;
+   gather the live logical prefix once per layer on the MLU, not once per Beam.
+   For Decode combine the shared-prefix and private-suffix results with FP32
+   log-sum-exp weights. The prefill operator accepts only the uncached query
+   tail and the total sequence length. It does not own native KV writes or
+   cache-manager layout.
 5. **Beam runtime (P2, open after P0):** use current main's engine plan and
    Worker binding for the native Runner, CUSTOM Attention, stage dispatch and
    resource ownership. Current canonical admission requires three SID tokens;
@@ -121,8 +127,8 @@ compatibility component; it does not enable the legacy Beam API.
    shutdown. Validate offline V1 before enabling online V1. Batching,
    quantization, multi-device and graph execution remain deferred.
 
-The development host has Python 3.11.15, Torch `2.7.0a0+git8802e90.aml` and
-`torch_mlu` `1.27.135+torch2.7.1`, but no installed base vLLM. `torch_mlu`
-warns that the Torch Git revision differs from its expected build, and
-`cnmon info` reports `CNDEV_ERROR_NO_DRIVER`. This is a host observation,
-not a supported runtime matrix.
+The standalone device tests ran on one MLU580-X6 with driver 6.5.42, Python
+3.11.15, Torch `2.7.0a0+git8802e90.aml`, `torch_mlu` `1.27.135+torch2.7.1`
+and vendor `flash-attn` `2.7.4+mlu0.12.0.pt2.7`. `torch_mlu` warns about the
+Torch Git revision and the MLU-OPS version. This is evidence for the scoped
+operator tests, not a supported native vLLM runtime matrix.

@@ -29,6 +29,7 @@ HOST_TESTS = (
     "tests/config/test_validate_config.py",
     "tests/packaging/test_install_metadata.py",
     "tests/v1/beam/test_beam_cpu_reference.py",
+    "tests/v1/beam/test_mlu_attention_contract.py",
     "tests/v1/beam/test_mlu_eager_beam.py",
 )
 
@@ -72,7 +73,16 @@ def test_counts(path: Path) -> dict[str, int]:
 
 
 def installed_versions() -> dict[str, str | None]:
-    names = ("torch", "torch-mlu", "byted-torch-mlu", "vllm", "vllm-mlu", "pytest", "setuptools")
+    names = (
+        "torch",
+        "torch-mlu",
+        "byted-torch-mlu",
+        "flash-attn",
+        "vllm",
+        "vllm-mlu",
+        "pytest",
+        "setuptools",
+    )
     result: dict[str, str | None] = {}
     for name in names:
         try:
@@ -199,7 +209,11 @@ raise SystemExit(pytest.main(sys.argv[2:]))
             str(installed),
             "-q",
             "--import-mode=importlib",
-            *(() if receipt["dtype"] == "both" else ("-k", receipt["dtype"])),
+            *(
+                ()
+                if receipt["dtype"] == "both"
+                else ("-k", f"{receipt['dtype']} or test_two_pinned_staging_slots")
+            ),
             "--junitxml",
             str(report),
             str(checkout / "plugins/mlu/tests"),

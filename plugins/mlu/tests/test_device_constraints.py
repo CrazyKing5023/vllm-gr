@@ -4,8 +4,10 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 from vllm_gr_mlu.beam import select_beams
@@ -18,6 +20,7 @@ from vllm_gr.constraints.artifact import save_constraint_table_artifact
 from vllm_gr.constraints.backend import ConstraintMetadata, ConstraintOutput
 from vllm_gr.constraints.cpu_backend import CPUConstraintBackend
 from vllm_gr.constraints.loader import load_constraint_backend
+from vllm_gr.constraints.table import validate_constraint_table
 from vllm_gr.platforms import activate_backend, register_backend
 from vllm_gr.platforms.registry import _reset_backend_registry_for_tests
 
@@ -83,6 +86,67 @@ def test_mlu_constraints_full_vocabulary_parity(
     finally:
         backend.close()
         reference.close()
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])  # type: ignore[misc]
+def test_mlu_constraint_at_onerec_vocabulary_size(
+    tmp_path: Path, mlu_device: torch.device, dtype: torch.dtype
+) -> None:
+    vocab = 176384
+    base = make_table()
+    offsets = np.full(vocab + 1, 2, dtype=np.int32)
+    offsets[:2] = 0
+    offsets[-1] = 3
+    table = replace(
+        base,
+        first_token_ids=np.array([1, vocab - 1], dtype=np.int32),
+        first_token_offsets=None,
+        prefix1_offsets=offsets,
+        prefix1_pair_keys=np.array([vocab + 2, vocab + 4, (vocab - 1) * vocab + 5], dtype=np.int64),
+        metadata=replace(
+            base.metadata,
+            vocab_size=vocab,
+            total_bytes=base.total_bytes - base.prefix1_offsets.nbytes + offsets.nbytes,
+        ),
+    )
+    validate_constraint_table(table)
+    path = tmp_path / "onerec-shape.safetensors"
+    artifact_digest = save_constraint_table_artifact(table, path)
+    spec = ConstraintTableSpec(
+        enabled=True,
+        backend=ConstraintBackendKind.MLU,
+        max_top_k=128,
+        path=str(path),
+        artifact_digest=artifact_digest,
+        tokenizer_digest=table.metadata.tokenizer_digest,
+    )
+    rows = 128
+    backend = load_constraint_backend(
+        spec,
+        device=mlu_device,
+        vocab_size=vocab,
+        dtype=dtype,
+        max_rows=rows,
+    )
+    assert backend is not None
+    try:
+        logits = torch.full((rows, vocab), -0.5, device=mlu_device, dtype=dtype)
+        logits[:, 1] = 2.0
+        logits[:, 4] = 0.5
+        prefixes = torch.tensor(
+            [[1, 2, 0], [vocab - 1, 5, 0]] * 64, device=mlu_device, dtype=torch.int32
+        )
+        temperature = torch.ones(1, device=mlu_device)
+        output = backend.select(logits, ConstraintMetadata(prefixes, temperature, 2, 128))
+        assert output.valid_mask.sum(dim=-1).tolist() == [2] * rows
+        assert output.token_ids[:, :2].tolist() == [[1, 0], [1, 4]] * 64
+        lse = torch.logsumexp(
+            torch.tensor([2.0, 0.5, np.log(vocab - 2) - 0.5], dtype=torch.float32), 0
+        )
+        expected = torch.tensor([[2.0, -0.5], [2.0, 0.5]] * 64) - lse
+        torch.testing.assert_close(output.logprobs[:, :2].cpu(), expected, rtol=1e-4, atol=1e-3)
+    finally:
+        backend.close()
 
 
 @pytest.mark.parametrize("width", [1, 4, 32, 128])  # type: ignore[misc]
