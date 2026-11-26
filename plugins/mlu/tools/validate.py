@@ -28,6 +28,8 @@ HOST_TESTS = (
     "tests/config/test_schema.py",
     "tests/config/test_validate_config.py",
     "tests/packaging/test_install_metadata.py",
+    "tests/v1/beam/test_beam_cpu_reference.py",
+    "tests/v1/beam/test_mlu_eager_beam.py",
 )
 
 SMOKE = """\
@@ -197,6 +199,7 @@ raise SystemExit(pytest.main(sys.argv[2:]))
             str(installed),
             "-q",
             "--import-mode=importlib",
+            *(() if receipt["dtype"] == "both" else ("-k", receipt["dtype"])),
             "--junitxml",
             str(report),
             str(checkout / "plugins/mlu/tests"),
@@ -212,7 +215,10 @@ def main() -> int:
     parser.add_argument("mode", choices=("host", "device"))
     parser.add_argument("--ref", default="HEAD", help="Git revision to validate")
     parser.add_argument("--output", type=Path, required=True, help="New receipt directory")
+    parser.add_argument("--dtype", choices=("both", "fp16", "bf16"), default="both")
     args = parser.parse_args()
+    if args.mode == "host" and args.dtype != "both":
+        parser.error("--dtype selects hardware cases and requires device mode")
     commit = subprocess.check_output(
         ["git", "rev-parse", "--verify", "--end-of-options", f"{args.ref}^{{commit}}"],
         cwd=ROOT,
@@ -223,6 +229,7 @@ def main() -> int:
     receipt: dict[str, Any] = {
         "commit": commit,
         "mode": args.mode,
+        "dtype": args.dtype,
         "platform": platform.platform(),
         "python": sys.version,
         "dependencies": installed_versions(),

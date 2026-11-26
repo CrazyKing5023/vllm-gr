@@ -1,9 +1,10 @@
 # Experimental vLLM-GR MLU provider (RFC #603)
 
 This subproject builds the independent `vllm-gr-mlu` distribution. It provides
-an API-v2 provider and canonical single-Trie constraint execution. **It does
-not enable GR Beam V1 inference.** The GR plugin rejects MLU runtime startup
-before applying any shared patches until a base MLU vLLM ABI is validated.
+an API-v2 provider, canonical single-Trie constraints, and standalone eager
+Beam and suffix KV primitives. **It does not enable GR Beam V1 inference.**
+The GR plugin rejects MLU runtime startup before applying any shared patches
+until a base MLU vLLM ABI is validated.
 
 ## Build and test the components
 
@@ -46,9 +47,34 @@ Run the device gate in the vendor image with an MLU device attached:
 python plugins/mlu/tools/validate.py device --ref HEAD --output /tmp/gr-mlu-device
 ```
 
-This gate verifies `cnmon`, then runs the standalone MLU constraint tests on
-the installed wheels. An unavailable device or skipped test fails the gate.
-Neither gate is an end-to-end Beam V1 acceptance test.
+This gate verifies `cnmon`, then runs constraint, Beam selection and suffix KV
+parity on the installed wheels. Both FP16 and BF16 are checked by default; pass
+`--dtype fp16` or `--dtype bf16` for one declared precision. An unavailable
+MLU or skipped selected test fails the gate. Neither gate is end-to-end Beam
+V1 acceptance.
+
+## Native runtime smoke (P0)
+
+In the pinned vendor image with an MLU attached, use an offline OneRec model
+and tokenizer snapshot and a fixed prompt file. Give the probe the actual
+installed vLLM and vendor distribution versions:
+
+```bash
+python plugins/mlu/tools/probe_native.py \
+    --model "$MODEL_SNAPSHOT" --model-revision "$MODEL_REVISION" \
+    --tokenizer-revision "$TOKENIZER_REVISION" --prompt-file "$PROMPT_FILE" \
+    --runtime-revision "$IMAGE_DIGEST" --base-vllm-commit "$VLLM_COMMIT" \
+    --vllm-version "$VLLM_VERSION" --vendor-version "$MLU_PLUGIN_VERSION" \
+    --output /tmp/gr-mlu-native
+```
+
+The probe checks native `mlu` placement on the Worker, records Runner method
+signatures, and requires one eager Prefill followed by enough Decode to return
+three tokens. It excludes the GR general plugin. `native.json` and `cnmon.log`
+are inputs for P0 review, not a completed P0 report: the image and source
+commit are supplied by the caller; paged KV layout, SDK/compiler compatibility,
+stream events, pinned Host staging and no-fallback operator profiling still
+need separate evidence.
 
 The constraint component accepts contiguous full-vocabulary FP16 or BF16
 logits and `constraint_table_v1`, scores in FP32 over the complete vocabulary,
@@ -82,12 +108,17 @@ compatibility component; it does not enable the legacy Beam API.
    `VLLM_PLUGINS`). Record MLU model and memory, driver/SDK, Python/compiler
    ABI, Torch/`torch_mlu`, model and tokenizer revisions. Verify stream/event
    completion, host staging, paged KV layout and fixed-logit operators.
-4. **Beam runtime (P2, open after P0):** use current main's engine plan and
+4. **Beam operators (part of P2):** check fixed-width `N=1/2/3` selection
+   against the CPU oracle, including ties, invalid parents, terminal ordering,
+   and repeated-parent suffix KV reorder. These components do not bind native
+   Runner or Attention state yet.
+5. **Beam runtime (P2, open after P0):** use current main's engine plan and
    Worker binding for the native Runner, CUSTOM Attention, stage dispatch and
-   resource ownership. Check `B=1`, fixed `W`, `N=1/2/3`, no CUDA/NPU
-   imports, Prefix Cache hits/misses, device Beam selection and KV reorder,
-   matching two-slot receipts, retirement, cancel/error/reuse and shutdown.
-   Validate the offline V1 entry point before enabling online V1. Batching,
+   resource ownership. Current canonical admission requires three SID tokens;
+   preserve that policy for existing backends when adding the MLU budget.
+   Check `B=1`, fixed `W`, `N=1/2/3`, no CUDA/NPU imports, Prefix Cache
+   hits/misses, matching two-slot receipts, retirement, cancel/error/reuse and
+   shutdown. Validate offline V1 before enabling online V1. Batching,
    quantization, multi-device and graph execution remain deferred.
 
 The development host has Python 3.11.15, Torch `2.7.0a0+git8802e90.aml` and
