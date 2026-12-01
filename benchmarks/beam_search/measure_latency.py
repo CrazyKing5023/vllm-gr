@@ -111,14 +111,16 @@ def prepare(args: argparse.Namespace) -> None:
         output_path=str(artifact),
         trust_remote_code=True,
     )
+    backend = getattr(args, "backend", "cuda")
+    eager_mlu = backend == "mlu"
     config = {
-        "beam_graph_enabled": True,
+        "beam_graph_enabled": not eager_mlu,
         "worker_decision": True,
         "beam_width": [args.beam_width] * args.generated_steps,
         "max_decode_steps": args.generated_steps,
         "constraint_mode": "table",
         "constraint_table": {
-            "backend": "cuda",
+            "backend": backend,
             "max_top_k": args.beam_width,
             "path": str(artifact.resolve()),
             "format": "constraint_table_v1",
@@ -132,9 +134,21 @@ def prepare(args: argparse.Namespace) -> None:
             prefill_token_buckets=[1024, 2048, 4096],
             beam_batch_sizes=[1, 2, 4],
         )
+    if eager_mlu:
+        config.update(
+            beam_width=None,
+            candidate_width=None,
+            beam_max_width=args.beam_width,
+            beam_candidate_width=args.beam_width,
+            beam_batch_sizes=[1],
+            prefill_graph_enabled=False,
+            enable_short_suffix_attention=False,
+        )
+    document = {"gr": config}
+    if not eager_mlu:
+        document["attention-config"] = {"backend": "CUSTOM"}
     (args.output_dir / "gr-config.yaml").write_text(
-        yaml.safe_dump({"attention-config": {"backend": "CUSTOM"}, "gr": config}, sort_keys=False),
-        encoding="utf-8",
+        yaml.safe_dump(document, sort_keys=False), encoding="utf-8"
     )
     write_json(
         args.output_dir / "setup.json",
@@ -161,12 +175,13 @@ def prepare(args: argparse.Namespace) -> None:
             "max_tokens_including_sid_boundaries": args.generated_steps + 2,
             "artifact_digest": artifact_digest,
             "tokenizer_digest": tokenizer_digest,
-            "graph_enabled": True,
+            "backend": backend,
+            "graph_enabled": not eager_mlu,
             "prefix_caching": False,
             "chunked_prefill": False,
             "timing": "end-to-end caller time; warmup excluded; generated beam IDs/scores/text materialized offline (full/compact normalized)",
             "online_streaming": False,
-            "candidate_width": [args.beam_width] * 3,
+            "candidate_width": [args.beam_width] * args.generated_steps,
         },
     )
 
@@ -319,16 +334,17 @@ def _legacy_ab_config(gr: dict[str, Any]) -> dict[str, Any]:
 
 
 def run_offline(args: argparse.Namespace, prompt: str, result: dict[str, Any]) -> None:
-    from vllm_gr.entrypoints import gr
+    from vllm_gr.entrypoints import gr as runtime_gr
     from vllm_gr.entrypoints.gr import GRLLM
     from vllm_gr.sampling_params import BeamSearchParams
 
-    runtime_source = Path(gr.__file__).resolve()
+    runtime_source = Path(runtime_gr.__file__).resolve()
     if root := os.environ.get("V1_PERF_REPO_ROOT"):
         if not runtime_source.is_relative_to(Path(root).resolve() / "vllm_gr"):
             raise RuntimeError(f"benchmark imported the wrong runtime: {runtime_source}")
     result["runtime_source"] = str(runtime_source)
     gr = json.loads((args.output_dir / "setup.json").read_text(encoding="utf-8"))["gr"]
+    eager_mlu = gr["constraint_table"]["backend"] == "mlu"
     engine_args = {
         "model": args.model,
         "trust_remote_code": True,
@@ -340,10 +356,12 @@ def run_offline(args: argparse.Namespace, prompt: str, result: dict[str, Any]) -
         "max_num_seqs": max(args.batch_sizes),
         "max_logprobs": args.beam_width,
         "gpu_memory_utilization": args.gpu_memory_utilization,
-        "enforce_eager": False,
+        "enforce_eager": eager_mlu,
         "seed": 0,
     }
-    if args.ab_legacy_config:
+    if eager_mlu:
+        engine_args.update(gr=gr, dtype="bfloat16", distributed_executor_backend="uni")
+    elif args.ab_legacy_config:
         engine_args["vllm_gr_config"] = _legacy_ab_config(gr)
     else:
         engine_args.update(gr=gr, attention_config={"backend": "CUSTOM"})
@@ -481,6 +499,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--prompt", type=Path, required=True)
     parser.add_argument("--input-len", type=int, default=1024)
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--backend", choices=("cuda", "mlu"), default="cuda")
     parser.add_argument("--beam-width", type=int, default=32)
     parser.add_argument("--generated-steps", type=int, default=3)
     parser.add_argument("--batch-sizes", type=int, nargs="+", default=[1, 2, 4])
@@ -501,6 +520,13 @@ def parse_args() -> argparse.Namespace:
     args = parser.parse_args()
     if args.ab_legacy_config and (not args.ab_prefill_grid or args.mode == "online"):
         parser.error("--ab-legacy-config requires an offline A/B pass")
+    if args.backend == "mlu" and (
+        args.batch_sizes != [1]
+        or args.beam_width > 128
+        or args.ab_prefill_grid
+        or args.ab_legacy_config
+    ):
+        parser.error("MLU requires --batch-sizes 1, Beam width <= 128, and no CUDA A/B options")
     if (
         args.beam_width <= 0
         or args.generated_steps != 3

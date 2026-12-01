@@ -273,6 +273,12 @@ def run_engine_core(
 
     from vllm.v1.engine.core import EngineCoreProc
 
+    from vllm_gr.platforms.loader import activate_current_backend
+
+    prepare = getattr(activate_current_backend(), "prepare_engine_core", None)
+    if prepare is not None:
+        prepare()
+
     # Guard against recursion: if vllm_gr/init.py was auto-imported in
     # the child process, run_patch() will have replaced
     # EngineCoreProc.run_engine_core with *this* function again.

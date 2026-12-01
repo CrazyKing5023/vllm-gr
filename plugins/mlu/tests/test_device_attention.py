@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 import torch
+from torch.autograd import DeviceType
 from torch.profiler import ProfilerActivity, profile
 from vllm_gr_mlu.attention import decode_attention, prefill_attention
 from vllm_gr_mlu.beam import select_beams
@@ -154,9 +155,8 @@ def test_two_pinned_staging_slots(mlu: Any) -> None:
 
 
 def _mlu_event_names(prof: profile) -> list[str]:
-    return [
-        event.name for event in prof.events() if str(event.device_type) == "DeviceType.PrivateUse1"
-    ]
+    # torch_mlu may rename the PrivateUse1 enum to MLU when formatting it.
+    return [event.name for event in prof.events() if event.device_type == DeviceType.PrivateUse1]
 
 
 def _copy_directions(names: list[str]) -> set[str]:

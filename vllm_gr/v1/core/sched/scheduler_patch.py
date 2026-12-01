@@ -111,9 +111,11 @@ def _patch_scheduler_reset_prefix_cache(scheduler_cls) -> None:
     scheduler_cls.reset_prefix_cache = patched_reset_prefix_cache
 
 
-def apply_scheduler_patch():
-    """Install the native scheduler hooks for Beam dispatch and completion."""
-    from vllm.v1.core.sched.scheduler import Scheduler
+def apply_scheduler_patch(scheduler_cls=None):
+    """Install Beam dispatch and completion on a native scheduler class."""
+    from vllm.v1.core.sched.scheduler import Scheduler as NativeScheduler
+
+    Scheduler = NativeScheduler if scheduler_cls is None else scheduler_cls
 
     from vllm_gr.v1.beam.batch_contracts import GRAdmissionError
     from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR

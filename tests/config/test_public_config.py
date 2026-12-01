@@ -89,8 +89,9 @@ def test_default_document_declares_every_public_option() -> None:
     assert gr_config_to_mapping(config)["gr"] == settings
 
 
+@pytest.mark.parametrize("backend", ["cuda", "mlu"])  # type: ignore[misc]
 def test_performance_gate_emits_server_config(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str
 ) -> None:
     from benchmarks.beam_search import measure_latency
     from tools.constraints import build_constraint_table
@@ -117,17 +118,25 @@ def test_performance_gate_emits_server_config(
             str(prompt),
             "--output-dir",
             str(tmp_path),
-            "--ab-prefill-grid",
-        ],
+            "--backend",
+            backend,
+        ]
+        + (["--ab-prefill-grid"] if backend == "cuda" else ["--batch-sizes", "1"]),
     )
     measure_latency.prepare(measure_latency.parse_args())
     config_path = tmp_path / "gr-config.yaml"
     config = load_gr_config(config_path)
-    assert config.attention_backend is not None and config.attention_backend.value == "CUSTOM"
+    if backend == "cuda":
+        assert config.attention_backend is not None and config.attention_backend.value == "CUSTOM"
+        assert config.deployment.prefill_token_buckets == (1024, 2048, 4096)
+    else:
+        assert config.attention_backend is None and not config.beam_graph_enabled
+        assert config.beam_max_width == 32 and config.deployment.beam_batch_sizes == (1,)
+        assert config.deployment.beam_width is None
     assert config.constraint_config.table is not None
+    assert config.constraint_config.table.backend.value == backend
     assert config.constraint_config.table.artifact_digest == digests[0]
     assert config.constraint_config.table.tokenizer_digest == digests[1]
-    assert config.deployment.prefill_token_buckets == (1024, 2048, 4096)
     assert (
         read_settings(config_path)["gr"] == json.loads((tmp_path / "setup.json").read_text())["gr"]
     )

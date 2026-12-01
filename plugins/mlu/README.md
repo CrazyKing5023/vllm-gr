@@ -1,11 +1,10 @@
 # Experimental vLLM-GR MLU provider (RFC #603)
 
 This subproject builds the independent `vllm-gr-mlu` distribution. It provides
-an API-v2 provider, canonical single-Trie constraints, and standalone eager
-Beam, Attention and suffix KV primitives. **It does not enable GR Beam V1
-inference.**
-The GR plugin rejects MLU runtime startup before applying any shared patches
-until a base MLU vLLM ABI is validated.
+an API-v2 provider and an experimental single-device GR Beam V1 path for
+OneRec (Qwen3). This path pins the Cambricon runtime to
+`vllm==0.29.0+mlu0.17.0.pt213` with `vllm-mlu==0.17.0+vllm0.29.0.pt213`.
+The built-in CUDA and Ascend runtime pins are unchanged.
 
 ## Build and test the components
 
@@ -71,11 +70,13 @@ python plugins/mlu/tools/probe_native.py \
     --output /tmp/gr-mlu-native
 ```
 
-The probe checks native `mlu` placement on the Worker, records Runner method
-signatures, and requires one eager Prefill followed by enough Decode to return
-three tokens. It excludes the GR general plugin. `native.json` and `cnmon.log`
-are inputs for P0 review, not a completed P0 report: the image and source
-commit are supplied by the caller. Native Runner KV layout and SDK/compiler
+The probe checks native `mlu` placement and async scheduling on the V1 Worker,
+records Runner method signatures, and requires one eager Prefill followed by
+Decode to return three tokens. It enables `mlu,mlu_hijack` by default, not the
+GR general plugin. Override `--plugins` if the vendor image uses other names.
+Use `--base-vllm-source-archive` to record a source bundle's SHA-256 alongside
+or instead of `--base-vllm-commit`. `native.json` and `cnmon.log` are inputs for
+P0 review, not a completed P0 report: Native Runner KV layout and SDK/compiler
 compatibility still need separate evidence. Standalone stream and operator
 traces do not verify the native Executor's receipt lifecycle.
 
@@ -89,43 +90,38 @@ Stable sort makes local exact ties deterministic, but cross-backend parity at
 the local Top-K cutoff is not required. The legacy Top-K adapter is only a
 compatibility component; it does not enable the legacy Beam API.
 
-## Review sequence
+## End-to-end GR Beam V1
 
-1. **Packaging and discovery (P1):** review the MLU core wheel, entry-point
-   object, import isolation, and errors for a missing or incompatible factory.
-   No built-in provider has been replaced.
-2. **Canonical constraint component (P1 / part of P2):** review artifact
-   validation before upload, readiness before the loader returns the backend,
-   and CPU reference comparisons. The public configuration spelling on current
-   main is `gr.constraint_mode: table` with `gr.constraint_table.backend: mlu`.
-   It is not an inference recipe yet.
-3. **Native ABI gate (P0, open):** current main's built-in vLLM pin is `0.30.0`;
-   the RFC describes an older `0.22.1` baseline. The public
-   [Cambricon candidate](https://github.com/Cambricon/vllm-mlu/tree/dc984838c63aef3de46bbadedd82d9848a19c5d2)
-   is on `v0.11.2-dev` and exposes native `mlu`, `MLUModelRunner`,
-   `execute_model` and `sample_tokens`; this is not proof of compatibility with
-   current main. Confirm the exact base vLLM commit and vendor distributions
-   before selecting Runner hooks. Run native eager OneRec Prefill/Decode with
-   GR's general plugin excluded (allow only the vendor plugins via
-   `VLLM_PLUGINS`). Record MLU model and memory, driver/SDK, Python/compiler
-   ABI, Torch/`torch_mlu`, model and tokenizer revisions. Verify stream/event
-   completion, host staging, paged KV layout and fixed-logit operators.
-4. **Eager operators (part of P2):** check fixed-width `N=1/2/3` selection,
-   repeated-parent suffix KV reorder, and GQA Attention against the CPU oracle.
-   The current vendor FlashAttention wheel rejects `block_table` at runtime;
-   gather the live logical prefix once per layer on the MLU, not once per Beam.
-   For Decode combine the shared-prefix and private-suffix results with FP32
-   log-sum-exp weights. The prefill operator accepts only the uncached query
-   tail and the total sequence length. It does not own native KV writes or
-   cache-manager layout.
-5. **Beam runtime (P2, open after P0):** use current main's engine plan and
-   Worker binding for the native Runner, CUSTOM Attention, stage dispatch and
-   resource ownership. Current canonical admission requires three SID tokens;
-   preserve that policy for existing backends when adding the MLU budget.
-   Check `B=1`, fixed `W`, `N=1/2/3`, no CUDA/NPU imports, Prefix Cache
-   hits/misses, matching two-slot receipts, retirement, cancel/error/reuse and
-   shutdown. Validate offline V1 before enabling online V1. Batching,
-   quantization, multi-device and graph execution remain deferred.
+With both GR wheels installed in the matched Cambricon environment, run:
+
+```bash
+MLU_VISIBLE_DEVICES=0 python plugins/mlu/tools/gr_beam_v1_smoke.py \
+    --model "$MODEL_SNAPSHOT" --output /tmp/gr-mlu-beam-v1
+```
+
+The smoke compiles a synthetic single-Trie catalog with the real OneRec
+snapshot's tokenizer. It checks `N=1/2/3` through `GRLLM.beam_search` and a
+loopback `/v1/completions` server, compares token IDs across both paths, and
+checks that the engine accepts new work after immediate cancellation. The
+output contains the artifact, the GR serving configuration, server logs, and
+`beam-v1.json`. Use `--mode offline --width 128` to check a larger fixed width.
+This does not evaluate catalog recall or performance.
+
+Use eager V1 and async scheduling, `tensor_parallel_size=1`, one logical
+request, fixed width at most 128, and `ignore_eos=true`. Set
+`gr.constraint_mode: table` and `gr.constraint_table.backend: mlu`. Beam Decode
+graphs, dynamic widths, multi-Trie tables, quantization, and multiple devices
+are outside this scope. For MLU, leave Attention on the native default rather
+than `CUSTOM`. The native model owns Prefill and the paged prompt KV; GR
+Decode uses a private suffix cache and merges shared-prefix and private-suffix
+attention with FP32 log-sum-exp. Full-vocabulary logits, candidates, and
+intermediate Beam state stay on MLU until the terminal result. The host
+scheduler retains dispatch, completion, and retirement ownership.
+
+The end-to-end baseline was one MLU580-X6 (driver 6.5.42), the MLU500 2.10.0
+userspace SDK, Python 3.11, Torch 2.13, `torch_mlu` 1.35.1, `torch_mlu_ops`
+1.14.1, vendor FlashAttention 0.20.1 and MLU Triton 2.1.3. Do not replace the
+Cambricon frontend with a community vLLM wheel.
 
 The standalone device tests ran on one MLU580-X6 with driver 6.5.42, Python
 3.11.15, Torch `2.7.0a0+git8802e90.aml`, `torch_mlu` `1.27.135+torch2.7.1`

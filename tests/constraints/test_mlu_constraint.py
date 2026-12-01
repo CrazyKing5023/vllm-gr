@@ -24,6 +24,7 @@ from vllm_gr.constraints.compiler import ConstraintTableResource
 from vllm_gr.constraints.cpu_backend import CPUConstraintBackend
 from vllm_gr.constraints.table import (
     CONSTRAINT_TABLE_TENSOR_NAMES,
+    ConstraintTable,
     validate_constraint_table,
 )
 
@@ -37,7 +38,7 @@ def plugin(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
 
 
 @pytest.fixture  # type: ignore[misc]
-def table():
+def table() -> ConstraintTable:
     artifact = make_table(
         first_token_ids=np.array([1, 3, 5], dtype=np.int32),
         prefix1_offsets=np.array([0, 0, 2, 2, 3, 3, 4], dtype=np.int32),

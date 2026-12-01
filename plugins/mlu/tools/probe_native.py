@@ -11,7 +11,7 @@ import json
 import os
 import subprocess
 import traceback
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any
 
@@ -21,11 +21,14 @@ def inspect_worker(worker: Any) -> dict[str, Any]:
     device = runner.device
     if device.type != "mlu":
         raise RuntimeError(f"native Worker Runner is not on MLU: {device!s}")
+    if runner.vllm_config.use_v2_model_runner:
+        raise RuntimeError("native probe requires ModelRunner V1")
     signatures = {
         name: str(inspect.signature(getattr(runner, name)))
         for name in ("execute_model", "sample_tokens")
     }
     return {
+        "async_scheduling": runner.vllm_config.scheduler_config.async_scheduling,
         "worker": f"{type(worker).__module__}.{type(worker).__qualname__}",
         "runner": f"{type(runner).__module__}.{type(runner).__qualname__}",
         "device": str(device),
@@ -33,25 +36,42 @@ def inspect_worker(worker: Any) -> dict[str, Any]:
     }
 
 
+class NativeProbeWorkerExtension:
+    """Expose inspection as a named RPC without serializing a callable."""
+
+    def gr_mlu_native_probe_inspect(self) -> dict[str, Any]:
+        return inspect_worker(self)
+
+
 def run(args: argparse.Namespace, receipt: dict[str, Any]) -> None:
+    if args.base_vllm_source_archive is not None:
+        with args.base_vllm_source_archive.open("rb") as source:
+            receipt["base_vllm_source_sha256"] = hashlib.file_digest(source, "sha256").hexdigest()
     result = subprocess.run(["cnmon", "info"], capture_output=True, text=True, check=False)
     (args.output / "cnmon.log").write_text(result.stdout + result.stderr, encoding="utf-8")
     result.check_returncode()
-    observed = {
-        "vllm": version("vllm"),
-        args.vendor_distribution: version(args.vendor_distribution),
-    }
+    expected = {"vllm": args.vllm_version, args.vendor_distribution: args.vendor_version}
+    observed: dict[str, str | None] = {}
+    for distribution in expected:
+        try:
+            observed[distribution] = version(distribution)
+        except PackageNotFoundError:
+            observed[distribution] = None
     receipt["versions"] = observed
-    if observed != {"vllm": args.vllm_version, args.vendor_distribution: args.vendor_version}:
+    if observed != expected:
         raise RuntimeError(
-            f"installed native runtime versions differ from the requested pins: {observed}"
+            f"native runtime version mismatch: expected {expected}, found {observed}"
         )
 
     plugins = tuple(item.strip() for item in args.plugins.split(",") if item.strip())
     if not plugins or "vllm_gr" in plugins:
         raise ValueError("select only the required vendor plugins, not vllm_gr")
+    # Spawned native workers must be able to import the probe extension by name.
+    probe_directory = str(Path(__file__).resolve().parent)
+    python_path = os.environ.get("PYTHONPATH")
     os.environ.update(
         {
+            "PYTHONPATH": os.pathsep.join(p for p in (probe_directory, python_path) if p),
             "VLLM_PLUGINS": ",".join(plugins),
             "VLLM_USE_V2_MODEL_RUNNER": "0",
             "HF_HUB_OFFLINE": "1",
@@ -91,15 +111,19 @@ def run(args: argparse.Namespace, receipt: dict[str, Any]) -> None:
         tensor_parallel_size=1,
         pipeline_parallel_size=1,
         distributed_executor_backend="uni",
+        worker_extension_cls="probe_native.NativeProbeWorkerExtension",
+        async_scheduling=args.async_scheduling,
         enable_chunked_prefill=False,
         enable_prefix_caching=False,
         max_model_len=args.max_model_len,
         max_num_seqs=1,
     )
-    workers = llm.collective_rpc(inspect_worker)
+    workers = llm.collective_rpc("gr_mlu_native_probe_inspect")
     receipt["workers"] = workers
     if len(workers) != 1:
         raise RuntimeError(f"expected one native execution worker, found {len(workers)}")
+    if workers[0]["async_scheduling"] != args.async_scheduling:
+        raise RuntimeError("native Worker did not honor the requested async scheduling mode")
     outputs = llm.generate(
         [prompt],
         SamplingParams(temperature=0, min_tokens=3, max_tokens=3, ignore_eos=True),
@@ -126,13 +150,17 @@ def main() -> int:
     parser.add_argument(
         "--runtime-revision", required=True, help="Pinned image digest or environment ID"
     )
+    parser.add_argument("--base-vllm-commit", help="Base commit supplied by the image owner")
     parser.add_argument(
-        "--base-vllm-commit", required=True, help="Base commit supplied by the image owner"
+        "--base-vllm-source-archive", type=Path, help="Hash a supplied source archive"
     )
     parser.add_argument("--vllm-version", required=True)
     parser.add_argument("--vendor-distribution", default="vllm-mlu")
     parser.add_argument("--vendor-version", required=True)
-    parser.add_argument("--plugins", default="mlu", help="Comma-delimited vendor vLLM plugin names")
+    parser.add_argument(
+        "--plugins", default="mlu,mlu_hijack", help="Comma-delimited vendor vLLM plugin names"
+    )
+    parser.add_argument("--async-scheduling", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--dtype", choices=("bfloat16", "float16"), default="bfloat16")
     parser.add_argument("--max-model-len", type=int, default=4096)
     parser.add_argument("--prompt-file", type=Path, required=True)
@@ -141,6 +169,8 @@ def main() -> int:
     )
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    if not args.base_vllm_commit and args.base_vllm_source_archive is None:
+        parser.error("provide --base-vllm-commit or --base-vllm-source-archive")
     if args.vendor_distribution.lower().replace("_", "-") == "vllm":
         parser.error("vendor distribution must not replace the base vLLM version check")
     args.output.mkdir(parents=True)
@@ -154,6 +184,7 @@ def main() -> int:
                 "tokenizer_revision",
                 "runtime_revision",
                 "base_vllm_commit",
+                "async_scheduling",
                 "dtype",
                 "vllm_version",
                 "vendor_distribution",

@@ -12,3 +12,15 @@ Follow the [GR dispatch setup](../docs/cli/README.md#enable-gr-dispatch) to run
 
 [`metrics.py`](metrics.py) contains shared latency statistics for the OneRec
 benchmarks, Beam latency gate, and Qwen benchmark.
+
+## Single-card MLU Beam latency
+
+In the [supported MLU environment](../plugins/mlu/README.md), use
+`python -m benchmarks.beam_search.measure_latency` with the `prepare`, `offline`,
+and `online` modes. Pass `--backend mlu --batch-sizes 1` and keep the model,
+constraint triples, prompt, width, token counts, and output directory identical
+across modes. This selects BF16 eager V1 with Prefix Cache disabled, not the
+CUDA graph workload. For the HTTP case, start a loopback GR server with the
+prepared `gr-config.yaml` settings and the same eager, cache, and capacity
+options. With synthetic triples, treat the result as a performance baseline,
+not RecIF recall or accuracy.

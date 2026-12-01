@@ -10,6 +10,7 @@ from typing import Any
 from vllm_gr.config import GRConfig
 from vllm_gr.config.models import (
     CONSTRAINT_TABLE_MAX_DECODE_STEPS,
+    ConstraintBackendKind,
     runtime_constraint_table,
 )
 from vllm_gr.platforms.beam_requests import (
@@ -58,7 +59,15 @@ def _reject_candidate_width_below_dynamic_schedule(
 def validate_gr_generation_budget(gr_config: GRConfig, max_tokens: int) -> None:
     """Fix constrained SID length to table depth; otherwise bound it by capacity."""
     table = runtime_constraint_table(gr_config)
-    if table is not None and table.enabled and max_tokens != CONSTRAINT_TABLE_MAX_DECODE_STEPS:
+    if (
+        table is not None
+        and table.enabled
+        and (
+            not 1 <= max_tokens <= CONSTRAINT_TABLE_MAX_DECODE_STEPS
+            if table.backend is ConstraintBackendKind.MLU
+            else max_tokens != CONSTRAINT_TABLE_MAX_DECODE_STEPS
+        )
+    ):
         raise ValueError(
             f"effective generation length {max_tokens} must equal {table.format} depth "
             f"({CONSTRAINT_TABLE_MAX_DECODE_STEPS})"

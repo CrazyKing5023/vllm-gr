@@ -21,6 +21,7 @@ HOST_TESTS = (
     "tests/constraints/test_loader.py",
     "tests/constraints/test_mlu_constraint.py",
     "tests/constraints/test_scoring.py",
+    "tests/platforms/test_mlu_native_probe.py",
     "tests/platforms/test_mlu_provider.py",
     "tests/platforms/test_plugin_loader.py",
     "tests/platforms/test_registry.py",

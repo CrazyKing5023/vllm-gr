@@ -26,7 +26,7 @@ def _device_type(config: Any, *, default: str | None = None) -> str | None:
 def validate_gr_device_config(config: Any, request: BeamBatchRequest | None = None) -> None:
     """Check execution support without importing a device runtime."""
     device = _device_type(config)
-    if device not in (None, "cuda", "npu"):
+    if device not in (None, "cuda", "npu", "mlu"):
         raise ValueError(
             "Asynchronous scheduling requires a CUDA ModelRunner or NPU ModelRunner V1"
         )
@@ -37,6 +37,32 @@ def validate_gr_device_config(config: Any, request: BeamBatchRequest | None = No
         from vllm_gr.platforms.ascend.admission import validate_npu_device_config
 
         validate_npu_device_config(config, gr_config, request)
+    if device == "mlu":
+        validate_mlu_beam_engine(config, gr_config)
+        if request is not None and (
+            len(request.items) != 1
+            or request.items[0].trie_id != 0
+            or request.beam_params.dynamic_beam_widths is not None
+            or request.beam_params.per_parent_beam_widths is not None
+        ):
+            raise ValueError("MLU Beam requires one request, Trie zero and fixed widths")
+
+
+def validate_mlu_beam_engine(config: Any, gr_config: GRConfig) -> None:
+    model = config.model_config
+    if config.use_v2_model_runner or not model.enforce_eager or gr_config.beam_graph_enabled:
+        raise ValueError("MLU Beam requires eager ModelRunner V1 and beam_graph_enabled=false")
+    if getattr(model.hf_text_config, "model_type", None) != "qwen3":
+        raise ValueError("MLU Beam V1 is supported for the Qwen3 text decoder")
+    if gr_config.attention_backend is not None:
+        raise ValueError("MLU Beam requires the native attention backend for Prefill")
+    table = runtime_constraint_table(gr_config)
+    if table is None or not table.enabled or table.backend is not ConstraintBackendKind.MLU:
+        raise ValueError("MLU Beam requires a canonical MLU constraint table")
+    if gr_config.beam_max_width is None or gr_config.beam_max_width > 128:
+        raise ValueError("MLU Beam requires a fixed startup width of at most 128")
+    if gr_config.beam_max_decode_steps > 3:
+        raise ValueError("MLU Beam supports at most three generated tokens")
 
 
 def validate_decode_token_budget(request: BeamBatchRequest, config: Any) -> None:
@@ -78,7 +104,9 @@ def validate_frontend_constraint_mode(
         return
 
     table = runtime_constraint_table(gr_config)
-    backend = ConstraintBackendKind.NPU if device == "npu" else ConstraintBackendKind.CUDA
+    backend = {"npu": ConstraintBackendKind.NPU, "mlu": ConstraintBackendKind.MLU}.get(
+        device or "cuda", ConstraintBackendKind.CUDA
+    )
     if table is None or not table.enabled or table.backend is not backend:
         raise ValueError(
             f"beam_search requires an enabled canonical {backend.value.upper()} constraint table"

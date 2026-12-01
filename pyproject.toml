@@ -161,3 +161,4 @@ fx_arange = "fx_arange"
 
 [tool.typos.default.extend-words]
 nd = "nd"
+byted = "byted"  # Vendor distribution name: byted-torch-mlu.

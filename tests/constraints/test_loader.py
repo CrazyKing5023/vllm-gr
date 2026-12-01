@@ -9,11 +9,12 @@ import importlib
 import weakref
 from collections.abc import Callable
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import numpy as np
 import pytest
 import torch
+from numpy.typing import NDArray
 
 from tests.constraints.test_table import make_table
 from vllm_gr.config import ConstraintBackendKind, ConstraintTableSpec
@@ -138,7 +139,7 @@ def test_upload_failure_rethrows_original_exception_and_releases_tensors(
     references: list[weakref.ReferenceType[torch.Tensor]] = []
     calls = 0
 
-    def upload(array: np.ndarray, device: torch.device) -> torch.Tensor:
+    def upload(array: NDArray[Any], device: torch.device) -> torch.Tensor:
         nonlocal calls
         del array, device
         calls += 1
@@ -169,7 +170,7 @@ def test_upload_sync_failure_releases_all_created_tensors(
     error = RuntimeError("upload stream sync failed")
     references: list[weakref.ReferenceType[torch.Tensor]] = []
 
-    def upload(array: np.ndarray, device: torch.device) -> torch.Tensor:
+    def upload(array: NDArray[Any], device: torch.device) -> torch.Tensor:
         del array, device
         tensor = torch.zeros(1)
         references.append(weakref.ref(tensor))

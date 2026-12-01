@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import zipfile
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -38,7 +39,7 @@ pytestmark = pytest.mark.cpu_test
 
 
 @pytest.fixture  # type: ignore[misc]
-def active_registry(monkeypatch: pytest.MonkeyPatch):
+def active_registry(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.delenv("VLLM_GR_BACKEND", raising=False)
     _reset_backend_registry_for_tests()
     yield
@@ -227,11 +228,14 @@ assert 'vllm_gr_mlu.constraints.selection' not in sys.modules
 native = ModuleType('vllm.platforms')
 native.current_platform = SimpleNamespace(device_type='mlu')
 sys.modules['vllm.platforms'] = native
+from importlib import metadata
+installed_version = metadata.version
+metadata.version = lambda name: '0.0.0' if name in ('vllm', 'vllm-mlu') else installed_version(name)
 from vllm_gr.plugin import initialize_runtime
 try:
     initialize_runtime()
 except UnsupportedBackendError as exc:
-    assert 'RFC #603 P0' in str(exc)
+    assert 'MLU Beam V1 runtime mismatch' in str(exc)
 else:
     raise AssertionError('unvalidated native Runner was accepted')
 assert 'vllm_gr.patch' not in sys.modules

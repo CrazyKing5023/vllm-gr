@@ -207,6 +207,35 @@ Installer: `vllm_gr.v1.worker.npu.kv_layout_patch.apply_npu_contiguous_kv_cache_
 
 Risk: `high`; process roles: `npu_worker`
 
+### GR-PATCH-023 — MLU additional_config Isolation
+
+Scope: `backend`; backend ID: `mlu`
+
+Owner: `plugins/mlu/src/vllm_gr_mlu/runtime.py`
+
+Installer: `vllm_gr_mlu.runtime.install_config_bridge`
+
+Target: Cambricon 0.29 PT213 `MluConfig.from_vllm_config`. The vendor parser
+validates a shallow copy without the GR configuration and engine-plan keys.
+
+Risk: `medium`; process roles: `main`, `engine_core`, `worker`
+
+### GR-PATCH-024 — MLU Scheduler, Runner, and Decode Attention
+
+Scope: `backend`; backend ID: `mlu`
+
+Owner: `plugins/mlu/src/vllm_gr_mlu/runtime.py` and `stage.py`
+
+Installer: `MLUBackendProvider` and `RunnerInstaller.install`
+
+Target: the Cambricon V1 `AsyncScheduler`, `MLUModelRunner`, and
+`Attention.forward`. The scheduler and Worker retain the GR stage protocol.
+Private suffix Attention is scoped to GR Decode. GR Prefill and ordinary
+inference retain vendor Attention. Validate with offline and HTTP Beam smoke
+and the installed-wheel device suite.
+
+Risk: `high`; process roles: `main`, `engine_core`, `worker`
+
 ## Retired patches
 
 Retired IDs stay in the YAML inventory for traceability. They have no active

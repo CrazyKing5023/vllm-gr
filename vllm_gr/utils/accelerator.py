@@ -17,7 +17,7 @@ def is_npu_available() -> bool:
     try:
         import torch_npu  # noqa: F401
 
-        return torch.npu.is_available()
+        return bool(getattr(torch, "npu").is_available())
     except (ImportError, AttributeError):
         return False
 
@@ -74,7 +74,11 @@ def _cleanup_torch_backend(backend, *, collect_ipc: bool) -> bool:
 
 
 def release_accelerator_memory() -> None:
-    """Release cached CUDA/NPU memory after engine shutdown."""
+    """Release cached accelerator memory after engine shutdown."""
+    mlu = getattr(torch, "mlu", None)
+    if mlu is not None and mlu.is_initialized():
+        _cleanup_torch_backend(mlu, collect_ipc=False)
+        return
     npu = getattr(torch, "npu", None)
     try:
         npu_initialized = npu is not None and npu.is_initialized()

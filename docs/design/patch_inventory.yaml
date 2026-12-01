@@ -383,6 +383,37 @@ patches:
     contract: npu-contiguous-prefix-kv-allocation
     removal_condition: Ascend exposes a backend contiguous-KV capability covering GR xllm without a native policy bridge
 
+  - id: GR-PATCH-023
+    scope: backend
+    backend_id: mlu
+    owner: plugins/mlu/src/vllm_gr_mlu/runtime.py
+    installer: vllm_gr_mlu.runtime.install_config_bridge
+    activation: pinned Cambricon 0.29 PT213 stack, after vendor hijacks and before vLLM constructs its engine
+    validator_or_test:
+      - tests/platforms/test_mlu_provider.py
+      - plugins/mlu/tools/gr_beam_v1_smoke.py
+    process_roles: [main, engine_core, worker]
+    target: vllm_mlu.mlu_config.MluConfig.from_vllm_config
+    risk: medium
+    contract: mlu-config-separates-gr-keys
+    removal_condition: vendor vLLM separates namespaced additional_config keys before MluConfig validation
+
+  - id: GR-PATCH-024
+    scope: backend
+    backend_id: mlu
+    owner: plugins/mlu/src/vllm_gr_mlu/runtime.py and plugins/mlu/src/vllm_gr_mlu/stage.py
+    installer: vllm_gr_mlu.provider.MLUBackendProvider and vllm_gr_mlu.runtime.RunnerInstaller.install
+    activation: pinned Cambricon 0.29 PT213, V1 runner; Decode attention is intercepted only inside the GR stage context
+    validator_or_test:
+      - plugins/mlu/tools/gr_beam_v1_smoke.py
+      - tests/v1/beam/test_mlu_eager_beam.py
+      - plugins/mlu/tests/test_device_attention.py
+    process_roles: [main, engine_core, worker]
+    target: vllm_mlu.v1.core.sched.async_scheduler.AsyncScheduler, vllm_mlu.v1.worker.gpu_model_runner.MLUModelRunner and vllm.model_executor.layers.attention.Attention.forward
+    risk: high
+    contract: mlu-native-prefill-eager-beam-suffix
+    removal_condition: vLLM exposes public Beam stage, scheduler and Attention extension points for the native MLU stack
+
 # IDs are retained here when the installer and its legacy surface have been removed.
 retired_patches:
   - id: GR-PATCH-006

@@ -24,28 +24,58 @@ class MLUBackendProvider:
     vllm_version_range = None
     vendor_version_range = None
     vendor_distribution = "vllm-mlu"
+    patch_ids = ("GR-PATCH-023", "GR-PATCH-024")
+
+    def create_config_service(self):
+        from .config import MLUConfigService
+
+        return MLUConfigService()
 
     def matches(self, identity: PlatformIdentity) -> bool:
         return identity.device_type == self.device_type
 
-    def check_environment(self) -> NoReturn:
-        # No native Runner/KV ABI has passed the RFC's P0 gate yet. Stop before
-        # core startup installs any patches for a runtime we cannot support.
+    def check_environment(self) -> dict[str, str]:
+        from importlib.metadata import PackageNotFoundError, version
+
         from vllm_gr.platforms.errors import UnsupportedBackendError
 
-        raise UnsupportedBackendError(
-            "vllm-gr-mlu provides constraint execution only: MLU Beam V1 requires "
-            "a validated base MLU vLLM V1 Runner/Executor and attention/KV ABI (RFC #603 P0)"
-        )
+        required = {"vllm": "0.29.0+mlu0.17.0.pt213", "vllm-mlu": "0.17.0+vllm0.29.0.pt213"}
+        try:
+            actual = {name: version(name) for name in required}
+        except PackageNotFoundError as error:
+            raise UnsupportedBackendError(
+                "MLU Beam V1 requires the Cambricon vLLM 0.29 PT213 stack"
+            ) from error
+        if actual != required:
+            raise UnsupportedBackendError(
+                f"MLU Beam V1 runtime mismatch: expected {required}, found {actual}"
+            )
+        return actual
 
-    def apply_runtime_patches(self, *, force: bool = False) -> NoReturn:
-        self.check_environment()
+    def apply_runtime_patches(self, *, force: bool = False) -> int:
+        # The vendor replaces EngineCore and EngineArgs methods at import time.
+        import vllm_mlu.mlu_hijack  # noqa: F401
+        from vllm_mlu.v1.core.sched.async_scheduler import AsyncScheduler
 
-    def get_model_runner_hooks(self) -> NoReturn:
-        self.check_environment()
+        from vllm_gr.v1.core.sched.scheduler_patch import apply_scheduler_patch
+
+        from .runtime import install_config_bridge
+
+        apply_scheduler_patch(AsyncScheduler)
+        return install_config_bridge()
+
+    def prepare_engine_core(self) -> None:
+        self.apply_runtime_patches()
+
+    def get_model_runner_hooks(self):
+        from .runtime import RUNNER
+
+        return RUNNER
 
     def get_attention_execution(self) -> NoReturn:
-        self.check_environment()
+        from vllm_gr.platforms.errors import UnsupportedBackendError
+
+        raise UnsupportedBackendError("MLU Beam V1 uses native Prefill Attention, not CUSTOM")
 
     def create_constraint_backend(
         self,

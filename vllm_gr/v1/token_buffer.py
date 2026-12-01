@@ -29,7 +29,7 @@ class NumpyTokenBuffer:
         self.length = len(owned_prompt)
         owned_prompt.resize((self.length + max_new_tokens,), refcheck=False)
         self.storage = owned_prompt
-        self._items = memoryview(owned_prompt)
+        self._items = owned_prompt.data
 
     def __len__(self) -> int:
         return self.length
@@ -131,10 +131,11 @@ def install_numpy_scheduler_data() -> None:
         block_ids: Any,
         prefill_token_ids: Any = None,
         uses_mrope: bool = False,
+        **kwargs: Any,
     ) -> Any:
         if isinstance(prefill_token_ids, NumpyTokenBuffer):
             prefill_token_ids = prefill_token_ids.copy()
-        return original(cls, request, block_ids, prefill_token_ids, uses_mrope=uses_mrope)
+        return original(cls, request, block_ids, prefill_token_ids, uses_mrope=uses_mrope, **kwargs)
 
     setattr(from_request, "_gr_numpy_tokens", True)
     NewRequestData.from_request = classmethod(  # type: ignore[method-assign,assignment]

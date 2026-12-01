@@ -40,8 +40,8 @@ def _prefix_kv(
     length: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     _validate_kv(query, key_pages, value_pages)
-    if not key_pages.is_contiguous() or not value_pages.is_contiguous():
-        raise ValueError("MLU prefix KV must be contiguous [blocks, block size, KV heads, dim]")
+    if key_pages.stride(-1) != 1 or value_pages.stride(-1) != 1:
+        raise ValueError("MLU prefix KV requires a dense head dimension")
     page_size = key_pages.shape[1]
     if type(length) is not int or length < 0 or page_size < 1:
         raise ValueError("MLU Attention prefix length or block size is invalid")
