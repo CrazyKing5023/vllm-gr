@@ -37,7 +37,7 @@ def _dispatch(
 ) -> list[tuple[str, dict[str, Any]]]:
     calls: list[tuple[str, dict[str, Any]]] = []
     serving_engine = ModuleType("vllm_gr.entrypoints.openai.serving_engine")
-    setattr(serving_engine, "beam_search", _recorder("v1", calls))
+    serving_engine.beam_search = _recorder("v1", calls)
     monkeypatch.setitem(sys.modules, serving_engine.__name__, serving_engine)
     config = None if additional is None else SimpleNamespace(additional_config=additional)
     serving = SimpleNamespace(engine_client=SimpleNamespace(vllm_config=config))
