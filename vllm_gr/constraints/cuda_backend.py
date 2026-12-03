@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from enum import Enum, auto
 from typing import TypedDict, cast
 
@@ -21,6 +21,7 @@ from vllm_gr.ops.cuda.rec_constrained_topk import (
     _rec_constrained_topk_cuda_out_unchecked,
     rec_constrained_topk_cuda,
     rec_constrained_topk_cuda_out,
+    select_constrained_slices_cuda_out,
     validate_cuda_sort_capacity,
 )
 
@@ -102,6 +103,17 @@ class CUDAConstraintBackend:
     def is_ready(self) -> bool:
         """Whether admission can use this backend without initialization work."""
         return self._state is _BackendState.READY
+
+    @property
+    def projected_vocab_window(self) -> tuple[int, int]:
+        return self.vocab_slice or (0, self.info.table_metadata.vocab_size)
+
+    def candidate_capacity(self, top_k: int) -> int:
+        """Power-of-two capacity covering each row's maximum legal fanout."""
+        info = self.info.table_metadata
+        root_degree = self._max_first_degree if info.trie_count > 1 else self._tables()[0].numel()
+        degree = max(top_k, root_degree, info.max_prefix1_degree, info.max_prefix2_degree, 1)
+        return 1 << (degree - 1).bit_length()
 
     def _tables(self) -> _ConstraintTables:
         tables = (
@@ -359,6 +371,40 @@ class CUDAConstraintBackend:
             specialize_steps=specialize_steps,
             validate=False,
             build_output=False,
+        )
+
+    def select_slices_out_unchecked(
+        self,
+        tiles: Iterable[tuple[int, torch.Tensor]],
+        metadata: ConstraintMetadata,
+        outputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+        *,
+        candidate_logits: torch.Tensor,
+        denominator_stats: torch.Tensor,
+        device_step: torch.Tensor | None,
+    ) -> None:
+        """Consume ordered logits tiles from a prevalidated Worker projection."""
+        if not self.is_ready:
+            raise RuntimeError("CUDA constraint backend is not ready")
+        if self.info.table_metadata.trie_count > 1 and metadata.trie_ids is None:
+            raise ValueError("multi-trie CUDA selection requires trie_ids")
+        offset, size = self.projected_vocab_window
+        select_constrained_slices_cuda_out(
+            tiles,
+            metadata.prefix_token_ids,
+            self._tables(),
+            metadata.temperatures,
+            metadata.current_step,
+            metadata.top_k,
+            outputs,
+            candidate_logits=candidate_logits,
+            denominator_stats=denominator_stats,
+            vocab_offset=offset,
+            vocab_size=size,
+            table_vocab_size=self.info.table_metadata.vocab_size,
+            device_step=device_step,
+            trie_ids=metadata.trie_ids,
+            first_token_offsets=self._first_token_offsets,
         )
 
     def close(self) -> None:

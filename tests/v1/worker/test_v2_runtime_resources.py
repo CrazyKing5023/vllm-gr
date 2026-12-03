@@ -194,6 +194,7 @@ def test_cleanup_releases_generation_and_receipt_without_releasing_model_resourc
     worker._gr_retirement_output = SimpleNamespace(owner=owner, _output=output)
     worker._gr_gpu_stage_runner_cache = {1: owner}
     worker._gr_gpu_stage_runner_cache_key = object()
+    slice_workspace = worker._gr_head_slice_workspace = Mock()
     head_cache = object()
     worker.model.lm_head = SimpleNamespace(_gr_unconstrained_head_layout=head_cache)
     context = object()
@@ -208,6 +209,8 @@ def test_cleanup_releases_generation_and_receipt_without_releasing_model_resourc
     graph.uninstall.assert_called_once()
     graph.clear.assert_called_once()
     assert worker.model.lm_head._gr_unconstrained_head_layout is head_cache
+    slice_workspace.release.assert_called_once()
+    assert not hasattr(worker, "_gr_head_slice_workspace")
     assert worker._beam_context is context and worker._beam_postprocess_workspaces is pool
     assert not hasattr(worker, "_gr_retirement_output")
     replacement = get_v2_runtime(worker)

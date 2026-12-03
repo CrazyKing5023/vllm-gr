@@ -136,11 +136,13 @@ def close_v2_runtime(runner: Any) -> None:
     a live borrower is rejected before any runtime reference is changed.
     Weight-only updates keep their existing model-owned cache refresh path.
     """
+    from vllm_gr.v1.worker.cuda.head_projection import close_head_slice_workspace
     from vllm_gr.v1.worker.cuda.v2.gpu_prefill_graph_runner_v2 import (
         uninstall_prefill_graph_manager_v2,
     )
 
     _require_released_v2_runtime(runner)
+    close_head_slice_workspace(runner)
     uninstall_prefill_graph_manager_v2(runner)
     graph = getattr(runner, "_beam_decode_graph", None)
     if graph is not None:

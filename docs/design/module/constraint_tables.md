@@ -57,6 +57,30 @@ this is documented intent rather than a tested invariant. The
 [CUDA backend](../../../vllm_gr/constraints/cuda_backend.py) implements
 selection.
 
+Fixed-width CUDA Decode can consume the existing vocabulary window in tiles
+via the shared `gr.head_slice`, `gr.head_slice_min_rows`, and
+`gr.head_slice_max_mb` settings. `0` disables tiling without disabling the
+catalog vocabulary window. An explicit positive width skips the automatic row
+threshold but not the eligibility, tile alignment or workspace checks. The
+constrained reducer uses its own alignment, allowing an explicit width of 8192
+for medium windows. It retains full-window FP32 logsumexp and canonical legal
+candidate order. Its budget includes the logits tile, candidate storage and
+normalization statistics. Unsupported projection dtypes, batch-invariant
+execution, dynamic widths and windows without workspace savings use the native
+projection and existing selector.
+
+Sliced sampling runs outside native Forward CUDA Graphs. V1 and V2 borrow a
+single ModelRunner workspace, not one workspace per cached batch adapter.
+Smaller batches reuse the existing row capacity when the tile and candidate
+geometry fit the configured budget. A table replacement or a slice-width
+change may resize the workspace; model reload and shutdown release it.
+
+Sampling reads the current concrete table and sizes candidate storage for it.
+Catalog counts are not Triton specialization keys. A compatible replacement
+prewarms the sliced kernels using temporary single-row scratch before
+publication, with a device step and selectors for multi-Trie tables. If
+prewarming fails, the Worker closes the candidate and keeps the previous table.
+
 ### Ascend
 
 The loader creates a six-table view per Trie. A multi-Trie table is rebased;

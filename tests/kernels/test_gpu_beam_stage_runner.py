@@ -959,13 +959,15 @@ def test_sliced_head_selection_can_capture_projection_and_repair(monkeypatch, to
             owner, hidden, rows, top_k, scratch, result[:3], result[3]
         )
 
-    with monkeypatch.context() as patch:
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with monkeypatch.context() as patch, torch.cuda.stream(stream):
         patch.setattr(torch, "mm", counted_mm)
         run()
     assert projections == [cols] * (vocab_size // cols) + [vocab_size % cols]
     torch.accelerator.synchronize()
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    with torch.cuda.graph(graph, stream=stream):
         run()
     for iteration in range(2):
         if iteration:
