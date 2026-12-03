@@ -95,17 +95,21 @@ class MLUGRPlatform(GRPlatform, MLUPlatform):
             raise ValueError(f"MLU GR requires a static result_width between 1 and {width}")
         if gr.attention_backend is not GRAttentionBackend.CUSTOM:
             raise ValueError("MLU GR requires CUSTOM Beam attention")
+        if gr.beam_graph_enabled and width != 4:
+            raise ValueError("MLU GR Decode graphs require W=K=4")
+        if deployment.prefill_graph_enabled:
+            raise ValueError("MLU GR requires native eager Prefill")
         if (
             not config.use_v2_model_runner
             or not config.model_config.enforce_eager
             or str(config.model_config.dtype) != "torch.bfloat16"
-            or gr.beam_graph_enabled
-            or deployment.prefill_graph_enabled
             or gr.beam_sid_stage_vocab
             or deployment.head_slice != 0
             or config.cache_config.cache_dtype not in ("auto", "bfloat16")
         ):
-            raise ValueError("MLU GR requires eager BF16 ModelRunner V2 with the full logits head")
+            raise ValueError(
+                "MLU GR requires BF16 ModelRunner V2 with native eager mode and the full logits head"
+            )
         if config.scheduler_config.max_num_batched_tokens < width:
             raise ValueError(f"MLU GR requires a token budget for {width} physical Decode rows")
         from vllm_gr.v1.core.sched.mlu_scheduler import configure_gr_scheduler
