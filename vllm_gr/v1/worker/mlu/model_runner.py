@@ -44,6 +44,7 @@ from vllm_gr.v1.worker.model_runner_patch import (
 from vllm_gr.v1.worker.runner import sample_gr_tokens
 
 from .beam_state import MLUBeamState
+from .decode_graph import MLUBeamDecodeGraph
 
 if TYPE_CHECKING:
     from torch import nn
@@ -63,11 +64,12 @@ class _BeamOwner:
 
 
 class MLUGRModelRunner(MLUModelRunner):
-    """Keep native Prefill and run the two GR Decode forwards in eager mode."""
+    """Keep native Prefill and execute the two GR Decode forwards."""
 
     _gr_ready = False
     _gr_pending_stage_sample = False
     _gr_attention_execution: MLUBeamKVPool | None = None
+    _gr_decode_graph: MLUBeamDecodeGraph | None = None
     _gr_owner: _BeamOwner | None = None
     _last_gr_retirement: GRRetireMetadata | None = None
     _load_with_constraints = make_load_model_with_constraint_backend(
@@ -123,6 +125,8 @@ class MLUGRModelRunner(MLUModelRunner):
         if tuple(self.kernel_block_sizes) != (block_size,):
             raise RuntimeError("MLU Beam requires one native kernel block per scheduler block")
         self._gr_attention_execution = MLUBeamKVPool(layers, width=gr.beam_max_width)
+        if gr.beam_graph_enabled:
+            self._gr_decode_graph = MLUBeamDecodeGraph(self.device, self._decode_hidden)
         self._gr_ready = True
 
     def execute_model(self, scheduler_output, *args, **kwargs):
@@ -191,24 +195,41 @@ class MLUGRModelRunner(MLUModelRunner):
         return self.model.compute_logits(native.hidden_states[batch.logits_indices]).contiguous()
 
     def _decode_logits(self, owner: _BeamOwner) -> torch.Tensor:
-        pool = self._gr_attention_execution
         stage, state = owner.last_stage, owner.state
-        if pool is None or stage.kind is not GRStageKind.DECODE or stage.decode_step is None:
+        if stage.kind is not GRStageKind.DECODE or stage.decode_step is None:
             raise RuntimeError("MLU GR Decode requires initialized attention and a Decode frame")
-        width = state.beam_width
         positions = torch.full(
-            (width,),
+            (state.beam_width,),
             stage.num_prompt_tokens + stage.decode_step,
             dtype=torch.int32,
             device=self.device,
         )
+        forward = self._decode_hidden if self._gr_decode_graph is None else self._gr_decode_graph.run
+        hidden = forward(
+            state.input_ids,
+            positions,
+            owner.prompt_blocks,
+            stage.num_prompt_tokens,
+            state.active_mask,
+            stage.decode_step + 1,
+        )
+        return self.model.compute_logits(hidden).contiguous()
+
+    def _decode_hidden(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        prompt_blocks: torch.Tensor,
+        prompt_length: int,
+        active_rows: torch.Tensor,
+        suffix_length: int,
+    ) -> torch.Tensor:
+        pool = self._gr_attention_execution
+        if pool is None:
+            raise RuntimeError("MLU GR Decode requires initialized attention")
+        width = input_ids.numel()
         with (
-            pool.decode(
-                owner.prompt_blocks,
-                stage.num_prompt_tokens,
-                state.active_mask,
-                stage.decode_step + 1,
-            ),
+            pool.decode(prompt_blocks, prompt_length, active_rows, suffix_length),
             set_forward_context(
                 None,
                 self.vllm_config,
@@ -219,8 +240,7 @@ class MLUGRModelRunner(MLUModelRunner):
             ),
             set_sp_forward_context(None, self.vllm_config, width, clear_sp_context=True),
         ):
-            hidden = self.model(input_ids=state.input_ids, positions=positions)
-        return self.model.compute_logits(hidden).contiguous()
+            return self.model(input_ids=input_ids, positions=positions)
 
     @torch.inference_mode()
     def sample_gr_stage(self, grammar_output=None) -> ModelRunnerOutput:
@@ -307,14 +327,21 @@ class MLUGRModelRunner(MLUModelRunner):
         )
         return output
 
-    def gr_graph_status(self) -> dict[str, dict]:
+    def gr_graph_status(self) -> dict:
+        if self._gr_decode_graph is not None:
+            return self._gr_decode_graph.status()
         return {"captured": {}, "fallback": {}}
 
     def shutdown(self) -> None:
         self._gr_ready = False
         self._gr_owner = None
-        self._gr_attention_execution = None
         try:
-            close_constraint_backend(self)
+            graph, self._gr_decode_graph = self._gr_decode_graph, None
+            if graph is not None:
+                graph.close()
         finally:
-            super().shutdown()
+            self._gr_attention_execution = None
+            try:
+                close_constraint_backend(self)
+            finally:
+                super().shutdown()
