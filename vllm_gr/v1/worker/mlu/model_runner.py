@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -46,6 +47,7 @@ from vllm_gr.v1.worker.runner import sample_gr_tokens
 
 from .beam_state import MLUBeamState
 from .decode_graph import MLUBeamDecodeGraph
+from .prefill_graph import MLUBeamPrefillGraph
 
 if TYPE_CHECKING:
     from torch import nn
@@ -71,6 +73,7 @@ class MLUGRModelRunner(MLUModelRunner):
     _gr_pending_stage_sample = False
     _gr_attention_execution: MLUBeamKVPool | None = None
     _gr_decode_graph: MLUBeamDecodeGraph | None = None
+    _gr_prefill_graph: MLUBeamPrefillGraph | None = None
     _gr_owner: _BeamOwner | None = None
     _last_gr_retirement: GRRetireMetadata | None = None
     _load_with_constraints = make_load_model_with_constraint_backend(
@@ -128,6 +131,8 @@ class MLUGRModelRunner(MLUModelRunner):
         self._gr_attention_execution = MLUBeamKVPool(layers, width=gr.beam_max_width)
         if gr.beam_graph_enabled:
             self._gr_decode_graph = MLUBeamDecodeGraph(self.device, self._decode_hidden)
+        if gr.deployment.prefill_graph_enabled:
+            self._gr_prefill_graph = MLUBeamPrefillGraph(self.device)
         self._gr_ready = True
 
     def execute_model(self, scheduler_output, *args, **kwargs):
@@ -182,7 +187,9 @@ class MLUGRModelRunner(MLUModelRunner):
         for request in scheduled.scheduled_new_reqs:
             if isinstance(request.prefill_token_ids, np.ndarray):
                 request.prefill_token_ids = request.prefill_token_ids.tolist()
-        result = original(self, scheduled, *args, **kwargs)
+        graph = self._gr_prefill_graph
+        with graph.wrap(self.model) if graph is not None else nullcontext():
+            result = original(self, scheduled, *args, **kwargs)
         native = self.execute_model_state
         self.execute_model_state = None
         if result is not None or native is None or native.hidden_states is None:
@@ -333,20 +340,27 @@ class MLUGRModelRunner(MLUModelRunner):
         return output
 
     def gr_graph_status(self) -> dict:
-        if self._gr_decode_graph is not None:
-            return self._gr_decode_graph.status()
-        return {"captured": {}, "fallback": {}}
+        decode = self._gr_decode_graph
+        status = decode.status() if decode is not None else {"captured": {}, "fallback": {}}
+        if self._gr_prefill_graph is not None:
+            status["prefill"] = self._gr_prefill_graph.status()
+        return status
 
     def shutdown(self) -> None:
         self._gr_ready = False
         self._gr_owner = None
+        prefill, self._gr_prefill_graph = self._gr_prefill_graph, None
+        decode, self._gr_decode_graph = self._gr_decode_graph, None
         try:
-            graph, self._gr_decode_graph = self._gr_decode_graph, None
-            if graph is not None:
-                graph.close()
+            if prefill is not None:
+                prefill.close()
         finally:
-            self._gr_attention_execution = None
             try:
-                close_constraint_backend(self)
+                if decode is not None:
+                    decode.close()
             finally:
-                super().shutdown()
+                self._gr_attention_execution = None
+                try:
+                    close_constraint_backend(self)
+                finally:
+                    super().shutdown()
