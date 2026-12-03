@@ -1,7 +1,7 @@
 # vllm check-env
 
 `vllm check-env --gr` checks the installed vLLM version and reports the
-selected platform. On Ascend it also checks the vendor runtime packages.
+selected platform. On Ascend and MLU it also checks the vendor runtime packages.
 
 ## Usage
 
@@ -28,6 +28,10 @@ The Triton check imports the module that Python actually resolves. Installing
 the `triton-ascend` distribution is not sufficient on its own: a standard
 `triton` wheel installs the same top-level package and can overwrite it.
 
+The built-in MLU implementation checks the exact Cambricon vLLM, PyTorch,
+operators, and Triton builds listed in the
+[MLU installation guide](../getting_started/installation/mlu.md).
+
 ## Output and exit status
 
 On success the command prints a header followed by one `name: value` line per
@@ -39,7 +43,7 @@ vLLM-GR environment check passed
   platform: cuda
 ```
 
-A version mismatch or a missing or broken Ascend runtime raises an error with
+A version mismatch or a missing or broken vendor runtime raises an error with
 the found and required versions, and the command exits non-zero. `--npu` on a
 host whose auto-detection selects another device fails the platform check.
 

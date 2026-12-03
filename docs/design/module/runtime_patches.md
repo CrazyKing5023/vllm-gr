@@ -127,7 +127,10 @@ Risk: `high`; process roles: `npu_worker`
 
 Scope: `core`; backend ID: `null`
 
-The worker binds the loaded table's token window to each model's logits processor.
+Runtime initialization loads the installer when the selected platform enables
+`enable_sliced_logits_patch`. Full-logits integrations can disable it while
+retaining the required Beam patches. The worker binds the loaded table's token
+window to each model's logits processor.
 Processors without a window use native full-vocabulary projection. Sliced
 projection also adapts log-probability collection. Head-derived caches must stay valid across
 native weight reload.
@@ -167,6 +170,15 @@ lets eligible Ascend xllm Beam layers request contiguous prefix K/V at native
 allocation. Attention row selection is a separate reader (`select_beam_rows`)
 that checks layout, strides and format before using the paged block table.
 An unsuitable layout keeps the gather path.
+
+## GR-PATCH-023 — MLU additional_config Filter
+
+Scope: `backend`; backend ID: `mlu`
+
+The Cambricon parser reconstructs its settings from `additional_config` and
+rejects keys it does not own. The MLU backend passes a filtered config copy
+to that parser in the frontend, EngineCore and Worker. The live config keeps
+its GR settings and admission limits throughout startup.
 
 ## Retired patches
 

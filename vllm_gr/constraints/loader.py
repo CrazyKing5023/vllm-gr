@@ -8,7 +8,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
@@ -28,24 +28,17 @@ from vllm_gr.constraints.backend import (
     ConstraintMetadata,
 )
 from vllm_gr.constraints.cpu_backend import CPUConstraintBackend
-from vllm_gr.constraints.cuda_backend import CUDAConstraintBackend
-from vllm_gr.constraints.npu_backend import NPUConstraintBackend
-from vllm_gr.constraints.npu_tables import (
-    NPUStageVocab,
-    build_npu_stage_vocab,
-    npu_trie_arrays,
-)
 from vllm_gr.constraints.table import (
     CONSTRAINT_TABLE_TENSOR_NAMES,
     ConstraintTable,
     token_id_window,
 )
-from vllm_gr.ops.cuda.rec_constrained_topk import validate_cuda_sort_capacity
-from vllm_gr.ops.npu.rec_constrained_topk import (
-    MAX_TOP_K,
-    NPUConstraintOp,
-    resolve_rec_constrained_topk_npu,
-)
+
+if TYPE_CHECKING:
+    from vllm_gr.constraints.cuda_backend import CUDAConstraintBackend
+    from vllm_gr.constraints.npu_backend import NPUConstraintBackend
+    from vllm_gr.constraints.npu_tables import NPUStageVocab
+    from vllm_gr.ops.npu.rec_constrained_topk import NPUConstraintOp
 
 _LOGIT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _READINESS_BACKGROUND_LOGIT = -0.25
@@ -212,6 +205,9 @@ def _upload_npu_backend(
     enable_npu_stage_vocab: bool = False,
     stage_lm_head: bool = DEFAULT_DEPLOYMENT.npu_stage_lm_head,
 ) -> tuple[NPUConstraintBackend, tuple[_ReadyCase, ...]]:
+    from vllm_gr.constraints.npu_backend import NPUConstraintBackend
+    from vllm_gr.constraints.npu_tables import build_npu_stage_vocab, npu_trie_arrays
+
     cases = tuple(
         case
         for trie_id in range(table.metadata.trie_count)
@@ -274,6 +270,9 @@ def _upload_cuda_backend(
     max_top_k: int,
     max_rows: int,
 ) -> tuple[CUDAConstraintBackend, tuple[_ReadyCase, ...]]:
+    from vllm_gr.constraints.cuda_backend import CUDAConstraintBackend
+    from vllm_gr.ops.cuda.rec_constrained_topk import validate_cuda_sort_capacity
+
     validate_cuda_sort_capacity(
         table.max_first_degree,
         table.metadata.max_prefix1_degree,
@@ -614,6 +613,8 @@ def load_constraint_backend(
         if device.type != "cuda":
             raise RuntimeError(f"CUDA constraint backend requires a CUDA device, got {device}")
     if backend_kind is ConstraintBackendKind.NPU:
+        from vllm_gr.ops.npu.rec_constrained_topk import MAX_TOP_K, resolve_rec_constrained_topk_npu
+
         if max_top_k > MAX_TOP_K:
             raise ValueError(f"NPU constraint max_top_k must be <= {MAX_TOP_K}, got {max_top_k}")
         if device.type != "npu":

@@ -97,9 +97,16 @@ Risk: `critical`; process roles: `api_server`, `engine_core`
 
 Scope: `core`; backend ID: `null`
 
-Owner: `vllm_gr/v1/engine/core.py, core_socket.py, engine_core_patch.py, and hot_update.py`
+Owner: `vllm_gr/v1/engine/core.py, core_socket.py, engine_core_patch.py, hot_update.py, and worker_readiness.py`
 
 Installer: `vllm_gr.v1.engine.engine_core_patch.apply_engine_core_request_patches`
+
+The spawned GR entrypoint prepares the selected platform before capturing its
+native EngineCore entrypoint and installing GR EngineCore hooks. This preserves
+vendor startup hooks that run before the core constructor.
+
+MLU Beam readiness checks that the initialized EngineCore has a native
+BatchQueue with at least two slots before accepting requests.
 
 Risk: `critical`; process roles: `engine_core`
 
@@ -111,6 +118,9 @@ Owner: `vllm_gr/v1/core/sched/scheduler_patch.py and beam_async_scheduler.py`
 
 Installer: `vllm_gr.v1.core.sched.scheduler_patch.apply_scheduler_patch`
 
+The MLU Beam profile uses a scheduler subclass to wrap the vendor scheduling
+pass with shared GR admission, dispatch metadata and retirement.
+
 Risk: `critical`; process roles: `engine_core`
 
 ### GR-PATCH-022 — Prefix-cache hash memoization
@@ -120,6 +130,10 @@ Scope: `core`; backend ID: `null`
 Owner: `vllm_gr/v1/core/kv_cache_utils.py`
 
 Installer: `vllm_gr.v1.core.kv_cache_utils.apply_kv_hash_memo_patch`
+
+The memo uses the original two-argument hash factory. A factory with
+`num_hash_lookahead_tokens` keeps the native block hashing and EngineCore
+factory bindings so the native runtime can preserve its hash semantics.
 
 Risk: `high`; process roles: `engine_core`
 
@@ -160,6 +174,10 @@ Scope: `core`; backend ID: `null`
 Owner: `vllm_gr/v1/worker/sliced_logits_patch.py`
 
 Installer: `vllm_gr.v1.worker.sliced_logits_patch.apply_sliced_logits_patch`
+
+Runtime initialization imports the installer after the required Beam plan when
+the selected platform enables `enable_sliced_logits_patch`. Full-logits
+integrations can disable the installer and its imports.
 
 Risk: `medium`; process roles: `worker`
 
@@ -202,6 +220,19 @@ Owner: `vllm_gr/v1/worker/npu/kv_layout_patch.py`
 Installer: `vllm_gr.v1.worker.npu.kv_layout_patch.apply_npu_contiguous_kv_cache_patch`
 
 Risk: `high`; process roles: `npu_worker`
+
+### GR-PATCH-023 — MLU additional_config Filter
+
+Scope: `backend`; backend ID: `mlu`
+
+Owner: `vllm_gr/platforms/mlu/config_patch.py`
+
+Installer: `vllm_gr.platforms.mlu.config_patch.apply_mlu_config_patch`
+
+The vendor config parser receives a copy that omits GR transport keys.
+The live engine config retains the complete mapping for GR validation.
+
+Risk: `high`; process roles: `main`, `engine_core`, `worker`
 
 ## Retired patches
 

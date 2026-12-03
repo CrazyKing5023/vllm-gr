@@ -21,8 +21,9 @@ describe which dependencies the platform environment supplies.
 A vLLM-GR release can keep its existing vLLM requirement. When changing the
 supported vLLM version, update the relevant requirements, the
 [built-in runtime pins](../../vllm_gr/platforms/compat.py), and the tests for
-affected runtime paths together. The built-in checks and CI compare the exact
-public version and allow a local build suffix.
+affected runtime paths together. CUDA and Ascend validate the public vLLM
+version. MLU validates the exact Cambricon distribution build identifiers
+because the vendor builds are paired with a specific PyTorch ABI.
 
 The installed package metadata and `vllm_gr.__version__` must agree. A wheel
 built from a source distribution must retain that distribution's version.
@@ -41,7 +42,7 @@ python -m pytest --confcutdir=tests/packaging -q tests/packaging/test_install_me
 ### Wheel smoke test
 
 Check the built wheel's dependency metadata and import it outside the
-checkout using the target you changed (`cpu`, `cuda` or `npu`).
+checkout using the target you changed (`cpu`, `cuda`, `npu`, or `mlu`).
 
 !!! warning "Build artifacts"
 
