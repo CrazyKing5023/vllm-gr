@@ -29,7 +29,6 @@ class _LayerKV:
     paged_key: torch.Tensor
     paged_value: torch.Tensor
     suffix: torch.Tensor
-    reorder_buffer: torch.Tensor
 
 
 @dataclass(frozen=True)
@@ -54,31 +53,37 @@ class MLUBeamKVPool:
         if not layers or width < 1:
             raise ValueError("MLU Beam KV requires attention layers and a positive width")
         self._width = width
-        self._layers: dict[str, _LayerKV] = {}
+        caches = {}
         for name, layer in layers.items():
             impl = layer.impl
             if not isinstance(impl, MLUBeamAttentionImpl):
                 raise RuntimeError(f"MLU Beam attention was not selected for layer {name}")  # noqa: TRY004
-            paged_key, paged_value = impl.get_beam_prefix_cache(layer)
-            if not self._layers:
-                self._device = paged_key.device
-                self._block_size = paged_key.shape[2]
-            elif paged_key.device != self._device or paged_key.shape[2] != self._block_size:
-                raise ValueError("MLU Beam attention layers must share the device and block size")
-            _, kv_heads, _, head_size = paged_key.shape
-            suffix = paged_key.new_zeros((2, width, _MAX_SUFFIX_LENGTH, kv_heads, head_size))
-            self._layers[name] = _LayerKV(paged_key, paged_value, suffix, torch.empty_like(suffix))
+            caches[name] = impl.get_beam_prefix_cache(layer)
+        first_key = next(iter(caches.values()))[0]
+        self._device = first_key.device
+        _, kv_heads, self._block_size, head_size = first_key.shape
+        if any(
+            key.device != self._device or key.shape[1:] != first_key.shape[1:]
+            for key, _ in caches.values()
+        ):
+            raise ValueError("MLU Beam attention layers must share the device and KV geometry")
+        # One allocation per pool lets one gather and one clear cover all layers.
+        self._suffix = first_key.new_zeros(
+            (len(caches), 2, width, _MAX_SUFFIX_LENGTH, kv_heads, head_size)
+        )
+        self._reorder_buffer = torch.empty_like(self._suffix)
+        self._layers = {
+            name: _LayerKV(paged_key, paged_value, suffix)
+            for (name, (paged_key, paged_value)), suffix in zip(
+                caches.items(), self._suffix.unbind(0), strict=True
+            )
+        }
         self._query_offsets = torch.arange(width + 1, dtype=torch.int32, device=self._device)
 
     @property
     def device_bytes(self) -> int:
         """Persistent device bytes owned by the pool, excluding shared prompt pages."""
-        tensors = (
-            tensor
-            for layer in self._layers.values()
-            for tensor in (layer.suffix, layer.reorder_buffer)
-        )
-        return self._query_offsets.nbytes + sum(tensor.nbytes for tensor in tensors)
+        return self._query_offsets.nbytes + self._suffix.nbytes + self._reorder_buffer.nbytes
 
     def _check_active_rows(self, active_rows: torch.Tensor) -> None:
         if (
@@ -140,16 +145,14 @@ class MLUBeamKVPool:
         ):
             raise ValueError("MLU Beam attention requires device integer parent indices")
         safe_parents = torch.where(active_rows, parent_indices, 0)
-        inactive = ~active_rows[None, :, None, None, None]
-        for layer in self._layers.values():
-            torch.index_select(layer.suffix, 1, safe_parents, out=layer.reorder_buffer)
-            layer.reorder_buffer.masked_fill_(inactive, 0)
-            layer.suffix.copy_(layer.reorder_buffer)
+        inactive = ~active_rows[None, None, :, None, None, None]
+        torch.index_select(self._suffix, 2, safe_parents, out=self._reorder_buffer)
+        self._reorder_buffer.masked_fill_(inactive, 0)
+        self._suffix.copy_(self._reorder_buffer)
 
     def reset(self) -> None:
         """Clear the suffix at a request boundary."""
-        for layer in self._layers.values():
-            layer.suffix.zero_()
+        self._suffix.zero_()
 
 
 class MLUBeamAttentionBackend(TMOFlashAttentionBackend):
