@@ -152,6 +152,11 @@ with patch.object(metadata, "entry_points", side_effect=current_group_only):
 
 @pytest.mark.l1  # type: ignore[misc]
 def test_cuda_plugin_initialization_does_not_import_ascend() -> None:
+    from vllm_gr.platforms.compat import SUPPORTED_VLLM_VERSION, installed_version
+
+    installed = installed_version("vllm")
+    if installed is not None and installed.partition("+")[0] != SUPPORTED_VLLM_VERSION:
+        pytest.skip(f"CUDA initialization requires vLLM {SUPPORTED_VLLM_VERSION}, found {installed}")
     project_root = REPO_ROOT
     code = """
 import sys
@@ -358,22 +363,19 @@ import sys
 os.environ["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
 os.environ["VLLM_PLUGINS"] = ""
 
-# Ascend images install torch_npu, and this transformers release eagerly
-# imports it from its NPU flash-attention integration whenever its package
-# probe finds it. The shared modules legitimately reach vllm.config ->
-# transformers, so hide the package from that upstream probe: the
-# integration stays inert and the contract under test - the shared worker
-# modules load no device backend - stays observable on every host.
+# Upstream transformers, accelerate and Triton driver probes can load a
+# vendor runtime merely because it is installed. Hide those optional probes
+# so the test covers the shared GR modules' own imports on each vendor image.
 import importlib.util
 
 _orig_find_spec = importlib.util.find_spec
 
-def _hide_torch_npu(name, *args, **kwargs):
-    if name == "torch_npu":
+def _hide_accelerator_probes(name, *args, **kwargs):
+    if name in ("torch_npu", "torch_mlu", "triton", "pytorch-triton-xpu"):
         return None
     return _orig_find_spec(name, *args, **kwargs)
 
-importlib.util.find_spec = _hide_torch_npu
+importlib.util.find_spec = _hide_accelerator_probes
 
 for suffix in (
     "worker.gr_execution",
@@ -387,8 +389,11 @@ for suffix in (
 
 unexpected = [
     name for name in sys.modules
-    if name.startswith(("vllm_gr.v1.worker.cuda.", "vllm_gr.v1.worker.npu."))
-    or name == "torch_npu" or name.startswith("torch_npu.")
+    if name.startswith((
+        "vllm_gr.v1.worker.cuda.", "vllm_gr.v1.worker.npu.", "vllm_gr.v1.worker.mlu.",
+        "vllm_gr.platforms.mlu",
+    ))
+    or name.partition(".")[0] in ("torch_npu", "torch_mlu", "vllm_mlu")
 ]
 assert not unexpected, unexpected
 """
