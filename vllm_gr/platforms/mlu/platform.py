@@ -60,6 +60,11 @@ class MLUGRPlatform(GRPlatform, MLUPlatform):
     def check_and_update_gr_config(self, config: VllmConfig) -> None:
         gr = GRConfig.from_vllm_config(config)
         width = gr.beam_max_width
+        deployment = gr.deployment
+        if deployment.mlu_paged_decode and (
+            width != 4 or config.model_config.hf_config.model_type != "qwen3"
+        ):
+            raise ValueError("gr.mlu_paged_decode requires a Qwen3 Beam profile with W=K=4")
         table = runtime_constraint_table(gr)
         if (
             width is None
@@ -79,7 +84,6 @@ class MLUGRPlatform(GRPlatform, MLUPlatform):
             raise ValueError(
                 f"MLU GR requires an enabled single-Trie platform table with max_top_k={width}"
             )
-        deployment = gr.deployment
         widths = (width,) * _STEPS
         if (
             deployment.beam_batch_sizes != (1,)
