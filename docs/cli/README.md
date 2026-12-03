@@ -18,13 +18,13 @@ surface only.
 
 <a id="enable-gr-dispatch"></a>
 
-### Enable `vllm ... --gr` on vLLM 0.30.0
+### Enable `vllm ... --gr`
 
-The native `vllm` executable is provided by vLLM. Apply the
-[vLLM 0.30.0 CLI patch](patches/vllm-0.30.0-gr-cli.patch) to enable
-GR dispatch. With the target virtual environment active, set `gr_checkout` to
-the absolute path of this GR checkout. For a wheel installation of vLLM 0.30.0,
-run:
+Apply the [vLLM CLI patch](patches/vllm-0.30.0-gr-cli.patch) to enable GR dispatch
+in the native `vllm` executable. The same patch applies to upstream vLLM 0.30.0
+and the pinned Cambricon vLLM `0.33.0+mlu0.18.0.pt214` build. Activate the target
+virtual environment and set `gr_checkout` to the absolute path of this GR
+checkout. For a wheel installation of vLLM, run:
 
 ```bash
 python -m pip show vllm
@@ -34,8 +34,8 @@ patch --dry-run --forward -d "$site_packages" -p1 < "$gr_cli_patch" &&
   patch --forward -d "$site_packages" -p1 < "$gr_cli_patch"
 ```
 
-For an editable vLLM 0.30.0 installation, use the vLLM source root in place of
-`$site_packages`. Reapply the patch after reinstalling vLLM 0.30.0, if needed.
+For an editable vLLM installation, use the vLLM source root in place of
+`$site_packages`. Reapply the patch after reinstalling vLLM, if needed.
 Commands without the GR switch continue through vLLM's normal CLI.
 
 !!! important "GR dispatch and forwarded options"

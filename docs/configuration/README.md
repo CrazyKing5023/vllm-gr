@@ -140,6 +140,7 @@ artifact layout and have their own version identifiers.
 | `gr.result_width` | Number of sequences to return, up to the final retained width. The default (`null`) uses the final retained width. |
 | `gr.worker_decision` | `true` enables worker-side Beam selection. `null` uses the platform default. |
 | `gr.max_decode_steps` | Generation capacity, excluding begin and end markers. It must cover the width lists and defaults to 3. |
+| `gr.mlu_paged_decode` | Opt in to [paged Beam Decode on MLU](../getting_started/installation/mlu.md#paged-beam-decode) for the BF16 Qwen3 profile with `W=K=4`. Defaults to `false`. |
 
 Unconstrained generation accepts widths from 1 to 1024. On Ascend,
 unconstrained generation requires equal candidate and retained widths at each
