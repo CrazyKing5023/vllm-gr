@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 
 _WIDTHS = (1, 4, 32, 128)
 _STEPS = 3
+_GRAPH_MAX_MODEL_LEN = 256
 
 
 class MLUGRPlatform(GRPlatform, MLUPlatform):
@@ -95,10 +96,16 @@ class MLUGRPlatform(GRPlatform, MLUPlatform):
             raise ValueError(f"MLU GR requires a static result_width between 1 and {width}")
         if gr.attention_backend is not GRAttentionBackend.CUSTOM:
             raise ValueError("MLU GR requires CUSTOM Beam attention")
-        if gr.beam_graph_enabled and width != 4:
-            raise ValueError("MLU GR Decode graphs require W=K=4")
-        if deployment.prefill_graph_enabled:
-            raise ValueError("MLU GR requires native eager Prefill")
+        if deployment.prefill_graph_enabled and not gr.beam_graph_enabled:
+            raise ValueError("MLU GR Prefill graphs require GR Decode graphs")
+        if gr.beam_graph_enabled and (
+            width != 4
+            or config.model_config.max_model_len > _GRAPH_MAX_MODEL_LEN
+            or config.model_config.hf_config.model_type != "qwen3"
+        ):
+            raise ValueError(
+                "MLU GR graphs require a Qwen3 profile with W=K=4 and max-model-len <= 256"
+            )
         if (
             not config.use_v2_model_runner
             or not config.model_config.enforce_eager
