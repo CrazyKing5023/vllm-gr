@@ -19,6 +19,7 @@ from vllm_mlu.v1.worker.gpu.model_runner import MLUModelRunner
 
 from vllm_gr.config import GRConfig
 from vllm_gr.platforms import fence_attention_selection_cache
+from vllm_gr.v1.attention.backends.beam_attn_mlu import MLUPagedBeamKVPool
 from vllm_gr.v1.beam.batch_contracts import BeamBatchOutput, BeamBatchResult, BeamRequestOutput
 from vllm_gr.v1.beam.dispatch import (
     GR_RETIRE_OUTPUT_ATTR,
@@ -70,7 +71,7 @@ class MLUGRModelRunner(MLUModelRunner):
 
     _gr_ready = False
     _gr_pending_stage_sample = False
-    _gr_attention_execution: MLUBeamKVPool | None = None
+    _gr_attention_execution: MLUBeamKVPool | MLUPagedBeamKVPool | None = None
     _gr_decode_graph: MLUBeamDecodeGraph | None = None
     _gr_prefill_graph: MLUBeamPrefillGraph | None = None
     _gr_owner: _BeamOwner | None = None
@@ -127,7 +128,12 @@ class MLUGRModelRunner(MLUModelRunner):
         block_size = self.kv_cache_config.kv_cache_groups[0].kv_cache_spec.block_size
         if tuple(self.kernel_block_sizes) != (block_size,):
             raise RuntimeError("MLU Beam requires one native kernel block per scheduler block")
-        self._gr_attention_execution = MLUBeamKVPool(layers, width=gr.beam_max_width)
+        if gr.deployment.mlu_paged_decode:
+            self._gr_attention_execution = MLUPagedBeamKVPool(
+                layers, width=gr.beam_max_width, max_prompt_length=self.model_config.max_model_len
+            )
+        else:
+            self._gr_attention_execution = MLUBeamKVPool(layers, width=gr.beam_max_width)
         if gr.beam_graph_enabled:
             self._gr_decode_graph = MLUBeamDecodeGraph(self.device, self._decode_hidden)
         if gr.deployment.prefill_graph_enabled:
@@ -205,6 +211,10 @@ class MLUGRModelRunner(MLUModelRunner):
         stage, state = owner.last_stage, owner.state
         if stage.kind is not GRStageKind.DECODE or stage.decode_step is None:
             raise RuntimeError("MLU GR Decode requires initialized attention and a Decode frame")
+        pool = self._gr_attention_execution
+        if stage.decode_step == 0 and isinstance(pool, MLUPagedBeamKVPool):
+            # Pack the current owner's prompt before graph capture or replay.
+            pool.prepare_prompt(owner.prompt_blocks, stage.num_prompt_tokens)
         positions = torch.full(
             (state.beam_width,),
             stage.num_prompt_tokens + stage.decode_step,

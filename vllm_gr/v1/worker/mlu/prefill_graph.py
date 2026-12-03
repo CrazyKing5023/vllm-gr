@@ -134,7 +134,11 @@ class MLUBeamPrefillGraph:
             self._fallback["attention_layout"] += 1
             return forward(**inputs)
         first = next(
-            (metadata for metadata in attention.values() if isinstance(metadata, TMOFlashAttentionMetadata)),
+            (
+                metadata
+                for metadata in attention.values()
+                if isinstance(metadata, TMOFlashAttentionMetadata)
+            ),
             None,
         )
         if first is None:
