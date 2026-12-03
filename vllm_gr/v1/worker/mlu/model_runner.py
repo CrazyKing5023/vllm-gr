@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
 from vllm.config import CUDAGraphMode
 from vllm.forward_context import BatchDescriptor, set_forward_context
@@ -172,6 +173,11 @@ class MLUGRModelRunner(MLUModelRunner):
         return torch.tensor(stage.kv_blocks[0][:pages], dtype=torch.int32, device=self.device)
 
     def _prefill_logits(self, scheduled, original, *args, **kwargs) -> torch.Tensor:
+        # vLLM 0.33 stages native prefill tokens with a list truth test.
+        # The GR dispatcher has already detached these request records.
+        for request in scheduled.scheduled_new_reqs:
+            if isinstance(request.prefill_token_ids, np.ndarray):
+                request.prefill_token_ids = request.prefill_token_ids.tolist()
         result = original(self, scheduled, *args, **kwargs)
         native = self.execute_model_state
         self.execute_model_state = None
@@ -194,7 +200,7 @@ class MLUGRModelRunner(MLUModelRunner):
         positions = torch.full(
             (width,),
             stage.num_prompt_tokens + stage.decode_step,
-            dtype=torch.long,
+            dtype=torch.int32,
             device=self.device,
         )
         with (
