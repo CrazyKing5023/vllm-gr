@@ -49,11 +49,536 @@ class TestMLUBeamAttention(unittest.TestCase):
             with self.subTest(prompt_length=prompt_length):
                 self._check_two_decode_stages(prompt_length)
 
+    def test_short_wide_batch_preserves_native_dense_geometry(self) -> None:
+        from vllm_gr.v1.worker.mlu.native_decode import MLUBatchedNativeBeamDecode
+
+        scorer = MLUBatchedNativeBeamDecode.__new__(MLUBatchedNativeBeamDecode)
+        scorer._max_length = scorer._packed_score_limit = 64
+        scorer._packed = SimpleNamespace(copy_prompt=lambda *args: None, reset=lambda: None)
+        runner = SimpleNamespace(
+            model=lambda **kwargs: None,
+            device=torch.device("cpu"),
+            dtype=torch.float32,
+            vocab_size=8,
+        )
+        prompts = (torch.zeros(25, dtype=torch.int32), torch.zeros(42, dtype=torch.int32))
+        width = 32
+        prefixes = torch.zeros((2, width, 1), dtype=torch.int32)
+        mask = torch.ones(2 * width, dtype=torch.bool)
+
+        def score_wave(_runner, _prefixes, _active, _lengths, groups, dense_tokens):
+            rows = sum(stop - start for _, start, stop in groups)
+            return torch.full((rows, runner.vocab_size), dense_tokens, dtype=runner.dtype)
+
+        with (
+            patch.object(scorer, "_cold_prefill", side_effect=lambda *_: nullcontext(None)),
+            patch.object(scorer, "_prefix_caches", return_value={}),
+            patch.object(scorer, "_score_wave", side_effect=score_wave) as wave,
+        ):
+            scores = scorer.score_batch(runner, prompts, prefixes, mask, (width, width))
+
+        self.assertEqual([call.args[-1] for call in wave.call_args_list], [26, 26, 43])
+        torch.testing.assert_close(scores[:width], torch.full_like(scores[:width], 26))
+        torch.testing.assert_close(scores[width:], torch.full_like(scores[width:], 43))
+
+    @torch.inference_mode()
+    def test_ragged_packed_suffix_matches_independent_native_attention(self) -> None:
+        from vllm_mlu import _mlu_ops, mlu_config
+
+        from vllm_gr.v1.attention.backends.beam_attn_mlu import (
+            MLUBeamAttentionBackend,
+            MLURaggedPackedBeamKVPool,
+        )
+
+        device = torch.device("mlu", torch.mlu.current_device())
+        with patch.object(mlu_config, "_MLU_CONFIG", mlu_config.MluConfig()):
+            impl = MLUBeamAttentionBackend.get_impl_cls()(
+                num_heads=_QUERY_HEADS,
+                head_size=_HEAD_SIZE,
+                scale=_SCALE,
+                num_kv_heads=_KV_HEADS,
+                alibi_slopes=None,
+                sliding_window=None,
+                kv_cache_dtype="auto",
+            )
+        impl.prefill_compute_dtype = torch.float32
+        generator = torch.Generator().manual_seed(349)
+
+        def values(*shape: int) -> torch.Tensor:
+            return torch.randn(shape, generator=generator).to(device=device, dtype=torch.bfloat16)
+
+        lengths = (17, 24, 33, 62)
+        max_length = max(lengths)
+        cache_pages = (max_length + _BLOCK_SIZE - 1) // _BLOCK_SIZE
+        cache = values(cache_pages, _KV_HEADS, _BLOCK_SIZE, 2 * _HEAD_SIZE)
+        name = "model.layers.0.self_attn.attn"
+        layer = SimpleNamespace(layer_name=name, impl=impl, kv_cache=cache)
+        pool = MLURaggedPackedBeamKVPool({name: layer}, _WIDTH, 4, max_prompt_length=max_length)
+        spec = SimpleNamespace(block_size=_BLOCK_SIZE, page_size_bytes=cache[0].nbytes)
+        self.assertEqual(
+            pool.device_bytes, pool.estimate_device_bytes({name: spec}, _WIDTH, 4, max_length)
+        )
+        native = impl.get_beam_prefix_cache(layer)
+
+        for count, depth in ((4, 2), (2, 1), (1, 2)):
+            with self.subTest(batch_size=count, depth=depth):
+                prompt_lengths = lengths[:count]
+                prefixes = []
+                for item, length in enumerate(prompt_lengths):
+                    # ModelRunner uses the same cold-seed scratch for successive prompts.
+                    cache.copy_(values(*cache.shape))
+                    pool.copy_prompt(item, length, {name: native})
+                    prefixes.append(
+                        tuple(
+                            part.transpose(1, 2).flatten(0, 1)[:length].clone() for part in native
+                        )
+                    )
+                # Changing the scratch once more must not change any packed prompt.
+                cache.zero_()
+                rows = count * _WIDTH
+                live_tokens = rows * depth
+                physical_tokens = max(max(prompt_lengths) + depth, live_tokens) + 1
+                q = values(physical_tokens, _QUERY_HEADS, _HEAD_SIZE)
+                k, v = (values(physical_tokens, _KV_HEADS, _HEAD_SIZE) for _ in range(2))
+                active = torch.arange(rows, device=device).remainder(_WIDTH).ne(3)
+                actual = torch.empty_like(q)
+                with (
+                    pool.decode_suffix(prompt_lengths, depth, active),
+                    patch.object(
+                        _mlu_ops, "flash_attention", wraps=_mlu_ops.flash_attention
+                    ) as flash,
+                ):
+                    impl.forward(layer, q, k, v, cache, None, actual)
+                flash.assert_called_once()
+                args = flash.call_args.kwargs
+                self.assertEqual(args["q"].size(0), live_tokens)
+                self.assertEqual(args["max_seq_len_q"], depth)
+                self.assertEqual(args["max_seq_len_kv"], max(prompt_lengths) + depth)
+                self.assertIsNone(args["block_tables"])
+                expected = torch.zeros_like(q)
+                for item, (length, pair) in enumerate(zip(prompt_lengths, prefixes, strict=True)):
+                    with self.subTest(item=item):
+                        size = length + depth
+                        native_offsets = torch.tensor((0, size), dtype=torch.int32, device=device)
+                        for beam_idx in range(_WIDTH - 1):
+                            start = (item * _WIDTH + beam_idx) * depth
+                            span = slice(start, start + depth)
+                            native_q = torch.cat(
+                                (values(length, _QUERY_HEADS, _HEAD_SIZE), q[span])
+                            )
+                            native_k = torch.cat((pair[0], k[span]))
+                            native_v = torch.cat((pair[1], v[span]))
+                            native_out = torch.empty_like(native_q)
+                            _mlu_ops.flash_attention(
+                                **{
+                                    **args,
+                                    "q": native_q,
+                                    "k": native_k,
+                                    "v": native_v,
+                                    "out": native_out,
+                                    "cu_seq_lens_q": native_offsets,
+                                    "cu_seq_lens_kv": native_offsets,
+                                    "max_seq_len_q": size,
+                                    "max_seq_len_kv": size,
+                                }
+                            )
+                            expected[span].copy_(native_out[-depth:])
+                torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+                pool.reset()
+
+    @torch.inference_mode()
+    def test_long_packed_wave_reuses_prompt_slots_in_requested_order(self) -> None:
+        from vllm_mlu import _mlu_ops, mlu_config
+
+        from vllm_gr.v1.attention.backends.beam_attn_mlu import (
+            MLUBeamAttentionBackend,
+            MLURaggedPackedBeamKVPool,
+        )
+
+        device = torch.device("mlu", torch.mlu.current_device())
+        with patch.object(mlu_config, "_MLU_CONFIG", mlu_config.MluConfig()):
+            impl = MLUBeamAttentionBackend.get_impl_cls()(
+                num_heads=_QUERY_HEADS,
+                head_size=_HEAD_SIZE,
+                scale=_SCALE,
+                num_kv_heads=_KV_HEADS,
+                alibi_slopes=None,
+                sliding_window=None,
+                kv_cache_dtype="auto",
+            )
+        impl.prefill_compute_dtype = torch.float32
+        generator = torch.Generator().manual_seed(624)
+
+        def values(*shape: int) -> torch.Tensor:
+            return torch.randn(shape, generator=generator).to(device=device, dtype=torch.bfloat16)
+
+        length, depth = 382, 2
+        groups = ((2, 2), (0, 1), (3, 2))
+        row_count = sum(count for _, count in groups)
+        kv_length = length + depth
+        pages = (length + _BLOCK_SIZE - 1) // _BLOCK_SIZE
+        cache = values(pages, _KV_HEADS, _BLOCK_SIZE, 2 * _HEAD_SIZE)
+        name = "model.layers.0.self_attn.attn"
+        layer = SimpleNamespace(layer_name=name, impl=impl, kv_cache=cache)
+        pool = MLURaggedPackedBeamKVPool(
+            {name: layer},
+            32,
+            4,
+            max_prompt_length=length,
+            tile_tokens=2048,
+            full_query_heads=_QUERY_HEADS,
+        )
+        spec = SimpleNamespace(
+            block_size=_BLOCK_SIZE,
+            page_size_bytes=cache[0].nbytes,
+            head_size=_HEAD_SIZE,
+            dtype=cache.dtype,
+        )
+        self.assertEqual(
+            pool.device_bytes,
+            pool.estimate_device_bytes(
+                {name: spec}, 32, 4, length, tile_tokens=2048, full_query_heads=_QUERY_HEADS
+            ),
+        )
+        prefixes = []
+        native = impl.get_beam_prefix_cache(layer)
+        for item in range(4):
+            cache.copy_(values(*cache.shape))
+            pool.copy_prompt(item, length, {name: native})
+            prefixes.append(
+                tuple(part.transpose(1, 2).flatten(0, 1)[:length].clone() for part in native)
+            )
+        live_tokens = row_count * depth
+        q = values(live_tokens + 1, _QUERY_HEADS, _HEAD_SIZE)
+        k, v = (values(live_tokens + 1, _KV_HEADS, _HEAD_SIZE) for _ in range(2))
+        active = torch.ones(row_count, dtype=torch.bool, device=device)
+        active[1] = False
+        actual = torch.empty_like(q)
+        with (
+            pool.decode_wave(groups, depth, active, full_query=True),
+            patch.object(_mlu_ops, "flash_attention", wraps=_mlu_ops.flash_attention) as flash,
+        ):
+            impl.forward(layer, q, k, v, cache, None, actual)
+        flash.assert_called_once()
+        args = flash.call_args.kwargs
+        self.assertEqual(args["max_seq_len_q"], kv_length)
+        self.assertEqual(args["q"].size(0), row_count * kv_length)
+        rows = [item for item, count in groups for _ in range(count)]
+        expected = torch.zeros_like(q)
+        offsets = torch.tensor((0, kv_length), dtype=torch.int32, device=device)
+        for index, item in enumerate(rows):
+            span = slice(index * depth, (index + 1) * depth)
+            native_q = torch.cat((values(length, _QUERY_HEADS, _HEAD_SIZE), q[span]))
+            native_k = torch.cat((prefixes[item][0], k[span]))
+            native_v = torch.cat((prefixes[item][1], v[span]))
+            native_out = torch.empty_like(native_q)
+            _mlu_ops.flash_attention(
+                **{
+                    **args,
+                    "q": native_q,
+                    "k": native_k,
+                    "v": native_v,
+                    "out": native_out,
+                    "cu_seq_lens_q": offsets,
+                    "cu_seq_lens_kv": offsets,
+                }
+            )
+            expected[span].copy_(native_out[-depth:])
+        expected[depth : 2 * depth].zero_()
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        pool.reset()
+
     @torch.inference_mode()
     def test_single_paged_decode_owns_tail_across_reorder_and_reuse(self) -> None:
         for prompt_length in (15, 16, 17):
             with self.subTest(prompt_length=prompt_length):
                 self._check_two_decode_stages(prompt_length, paged=True)
+
+    @torch.inference_mode()
+    def test_paged_suffix_batches_two_causal_queries_per_branch(self) -> None:
+        from vllm_mlu import _mlu_ops, mlu_config
+
+        from vllm_gr.v1.attention.backends.beam_attn_mlu import (
+            MLUBeamAttentionBackend,
+            MLUPagedBeamKVPool,
+        )
+
+        device = torch.device("mlu", torch.mlu.current_device())
+        with patch.object(mlu_config, "_MLU_CONFIG", mlu_config.MluConfig()):
+            impl = MLUBeamAttentionBackend.get_impl_cls()(
+                num_heads=_QUERY_HEADS,
+                head_size=_HEAD_SIZE,
+                scale=_SCALE,
+                num_kv_heads=_KV_HEADS,
+                alibi_slopes=None,
+                sliding_window=None,
+                kv_cache_dtype="auto",
+            )
+        impl.prefill_compute_dtype = torch.float32
+        cache = torch.zeros(
+            (2, _KV_HEADS, _BLOCK_SIZE, 2 * _HEAD_SIZE), device=device, dtype=torch.bfloat16
+        )
+        name = "model.layers.0.self_attn.attn"
+        layer = SimpleNamespace(layer_name=name, impl=impl, kv_cache=cache)
+        base_key, base_value = impl.get_beam_prefix_cache(layer)
+        pool = MLUPagedBeamKVPool({name: layer}, _WIDTH, max_prompt_length=20, retain_suffix=False)
+        gen = torch.Generator().manual_seed(201)
+
+        def tokens(rows: int, heads: int) -> torch.Tensor:
+            return torch.randn((rows, heads, _HEAD_SIZE), generator=gen).bfloat16()
+
+        for prompt_length in (15, 16, 17):
+            with self.subTest(prompt_length=prompt_length):
+                prefix = [tokens(prompt_length, _KV_HEADS) for _ in range(2)]
+                count = (prompt_length + _BLOCK_SIZE - 1) // _BLOCK_SIZE
+                for base, entries in zip((base_key, base_value), prefix, strict=True):
+                    for page, chunk in enumerate(entries.split(_BLOCK_SIZE)):
+                        base[page, :, : chunk.size(0)].copy_(chunk.transpose(0, 1))
+                original = cache.clone()
+                pool.prepare_prompt(
+                    torch.arange(count, dtype=torch.int32, device=device), prompt_length
+                )
+                depth = 2
+                active_tokens = _WIDTH * depth
+                q = tokens(active_tokens + 1, _QUERY_HEADS)
+                k, v = [tokens(active_tokens + 1, _KV_HEADS) for _ in range(2)]
+                qr, kr, vr = [tensor.to(device) for tensor in (q, k, v)]
+                output = torch.empty_like(qr)
+                with (
+                    pool.decode_suffix(prompt_length, depth, _WIDTH),
+                    patch.object(
+                        _mlu_ops, "flash_attention", wraps=_mlu_ops.flash_attention
+                    ) as flash,
+                ):
+                    impl.forward(layer, qr, kr, vr, cache, None, output)
+                flash.assert_called_once()
+                args = flash.call_args.kwargs
+                self.assertIs(args["is_causal"], True)
+                self.assertIs(args["return_lse"], False)
+                self.assertEqual(args["cu_seq_lens_q"].tolist(), [0, 2, 4, 6, 8])
+                dense_k, dense_v = (
+                    torch.cat(
+                        (
+                            common.expand(_WIDTH, -1, -1, -1),
+                            tail[:active_tokens].unflatten(0, (_WIDTH, depth)),
+                        ),
+                        dim=1,
+                    )
+                    for common, tail in zip(prefix, (k, v), strict=True)
+                )
+                self._assert_paged_call(
+                    args, prompt_length, torch.ones(_WIDTH, dtype=torch.bool), dense_k, dense_v
+                )
+                expected = torch.stack(
+                    [
+                        _dense_attention(
+                            q[offset:active_tokens:depth],
+                            dense_k[:, : prompt_length + offset + 1],
+                            dense_v[:, : prompt_length + offset + 1],
+                        )
+                        for offset in range(depth)
+                    ],
+                    dim=1,
+                ).flatten(0, 1)
+                torch.testing.assert_close(
+                    output[:active_tokens].cpu().float(), expected, atol=0.02, rtol=0
+                )
+                torch.testing.assert_close(output[active_tokens:].cpu(), torch.zeros_like(q[-1:]))
+                torch.testing.assert_close(cache, original, atol=0, rtol=0)
+                pool.reset()
+
+    @torch.inference_mode()
+    def test_packed_suffix_matches_native_attention_and_reuses_one_layer_tile(self) -> None:
+        from vllm_mlu import _mlu_ops, mlu_config
+
+        from vllm_gr.v1.attention.backends.beam_attn_mlu import (
+            MLUBeamAttentionBackend,
+            MLUPackedBeamKVPool,
+        )
+
+        device = torch.device("mlu", torch.mlu.current_device())
+        with patch.object(mlu_config, "_MLU_CONFIG", mlu_config.MluConfig()):
+            impl = MLUBeamAttentionBackend.get_impl_cls()(
+                num_heads=_QUERY_HEADS,
+                head_size=_HEAD_SIZE,
+                scale=_SCALE,
+                num_kv_heads=_KV_HEADS,
+                alibi_slopes=None,
+                sliding_window=None,
+                kv_cache_dtype="auto",
+            )
+        impl.prefill_compute_dtype = torch.float32
+        max_prompt_length, tile_tokens = 256, 2048
+        cache_shape = (17, _KV_HEADS, _BLOCK_SIZE, 2 * _HEAD_SIZE)
+        layers = {}
+        source_caches = {}
+        sources = {}
+        for index in range(2):
+            name = f"model.layers.{index}.self_attn.attn"
+            cache = torch.full(cache_shape, 19, device=device, dtype=torch.bfloat16)
+            layer = SimpleNamespace(layer_name=name, impl=impl, kv_cache=cache)
+            layers[name] = layer
+            sources[name] = torch.full_like(cache, -5)
+            source_caches[name] = impl.get_beam_prefix_cache(layer, sources[name])
+
+        pool = MLUPackedBeamKVPool(
+            layers,
+            max_prompt_length=max_prompt_length,
+            tile_tokens=tile_tokens,
+            full_query_heads=_QUERY_HEADS,
+        )
+        specs = {
+            name: SimpleNamespace(
+                block_size=_BLOCK_SIZE,
+                page_size_bytes=layer.kv_cache[0].nbytes,
+                head_size=_HEAD_SIZE,
+                dtype=torch.bfloat16,
+            )
+            for name, layer in layers.items()
+        }
+        self.assertEqual(
+            pool.device_bytes,
+            pool.estimate_device_bytes(specs, max_prompt_length, tile_tokens, _QUERY_HEADS),
+        )
+        generator = torch.Generator().manual_seed(206)
+
+        def tokens(rows: int, heads: int) -> torch.Tensor:
+            return torch.randn((rows, heads, _HEAD_SIZE), generator=generator).bfloat16()
+
+        for prompt_length, depth in ((15, 2), (16, 1), (81, 2), (158, 2), (190, 2), (253, 1)):
+            with self.subTest(prompt_length=prompt_length, depth=depth):
+                kv_length = prompt_length + depth
+                full_query = kv_length >= 192
+                requests = 8 if full_query else _WIDTH
+                query_length = kv_length if full_query else depth
+                count = (prompt_length + _BLOCK_SIZE - 1) // _BLOCK_SIZE
+                pages = list(range(count, 0, -1))
+                host_prefixes = {}
+                for name, pair in source_caches.items():
+                    prefix = tuple(tokens(prompt_length, _KV_HEADS) for _ in range(2))
+                    host_prefixes[name] = prefix
+                    for source, entries in zip(pair, prefix, strict=True):
+                        for physical, chunk in zip(pages, entries.split(_BLOCK_SIZE), strict=True):
+                            source[physical, :, : chunk.size(0)].copy_(chunk.transpose(0, 1))
+                original = {name: source.clone() for name, source in sources.items()}
+                pool.prepare_prompt(
+                    torch.tensor([*pages, -1], dtype=torch.int32, device=device),
+                    prompt_length,
+                    source_caches=source_caches,
+                )
+                active_tokens = requests * depth
+                with self.assertRaisesRegex(ValueError, "Invalid MLU packed suffix geometry"):
+                    pool.decode_suffix(prompt_length, depth, tile_tokens // kv_length + 1)
+                addresses = []
+                outputs = []
+                with pool.decode_suffix(prompt_length, depth, requests, full_query=full_query):
+                    for name, layer in layers.items():
+                        q = tokens(active_tokens + 1, _QUERY_HEADS)
+                        k, v = [tokens(active_tokens + 1, _KV_HEADS) for _ in range(2)]
+                        qr, kr, vr = [tensor.to(device) for tensor in (q, k, v)]
+                        output = torch.full_like(qr, float("nan"))
+                        with patch.object(
+                            _mlu_ops, "flash_attention", wraps=_mlu_ops.flash_attention
+                        ) as flash:
+                            impl.forward(layer, qr, kr, vr, layer.kv_cache, None, output)
+                        flash.assert_called_once()
+                        args = flash.call_args.kwargs
+                        self.assertIsNone(args["block_tables"])
+                        self.assertIs(args["is_causal"], True)
+                        self.assertIs(args["return_lse"], False)
+                        self.assertEqual(args["max_seq_len_q"], query_length)
+                        self.assertEqual(args["max_seq_len_kv"], kv_length)
+                        self.assertEqual(args["compute_dtype"], torch.float32)
+                        self.assertEqual(
+                            args["cu_seq_lens_q"].tolist(),
+                            [i * query_length for i in range(requests + 1)],
+                        )
+                        self.assertEqual(
+                            args["cu_seq_lens_kv"].tolist(),
+                            [i * kv_length for i in range(requests + 1)],
+                        )
+                        addresses.append((args["k"].data_ptr(), args["v"].data_ptr()))
+                        dense_k, dense_v = (
+                            torch.cat(
+                                (
+                                    prefix.expand(requests, -1, -1, -1),
+                                    tail[:active_tokens].unflatten(0, (requests, depth)),
+                                ),
+                                dim=1,
+                            )
+                            for prefix, tail in zip(host_prefixes[name], (k, v), strict=True)
+                        )
+                        native_k = dense_k.flatten(0, 1).to(device)
+                        native_v = dense_v.flatten(0, 1).to(device)
+                        native_q = qr[:active_tokens].contiguous()
+                        torch.testing.assert_close(args["k"], native_k, atol=0, rtol=0)
+                        torch.testing.assert_close(args["v"], native_v, atol=0, rtol=0)
+                        if full_query:
+                            padded_q = args["q"].unflatten(0, (requests, kv_length))
+                            torch.testing.assert_close(
+                                padded_q[:, :-depth], torch.zeros_like(padded_q[:, :-depth])
+                            )
+                            torch.testing.assert_close(
+                                padded_q[:, -depth:].flatten(0, 1), native_q, atol=0, rtol=0
+                            )
+                            single_q = tokens(requests * kv_length, _QUERY_HEADS).to(device)
+                            single_q = single_q.unflatten(0, (requests, kv_length))
+                            single_q[:, -depth:].copy_(native_q.unflatten(0, (requests, depth)))
+                            native_out = torch.empty_like(single_q)
+                            offsets = args["cu_seq_lens_kv"][:2]
+                            for index in range(requests):
+                                span = slice(index * kv_length, (index + 1) * kv_length)
+                                _mlu_ops.flash_attention(
+                                    **{
+                                        **args,
+                                        "q": single_q[index],
+                                        "k": native_k[span],
+                                        "v": native_v[span],
+                                        "out": native_out[index],
+                                        "cu_seq_lens_q": offsets,
+                                        "cu_seq_lens_kv": offsets,
+                                    }
+                                )
+                            expected = native_out[:, -depth:].flatten(0, 1)
+                        else:
+                            torch.testing.assert_close(args["q"], native_q, atol=0, rtol=0)
+                            expected = torch.empty_like(native_q)
+                            _mlu_ops.flash_attention(
+                                **{
+                                    **args,
+                                    "q": native_q,
+                                    "k": native_k,
+                                    "v": native_v,
+                                    "out": expected,
+                                }
+                            )
+                        dense = torch.stack(
+                            [
+                                _dense_attention(
+                                    q[offset:active_tokens:depth],
+                                    dense_k[:, : prompt_length + offset + 1],
+                                    dense_v[:, : prompt_length + offset + 1],
+                                )
+                                for offset in range(depth)
+                            ],
+                            dim=1,
+                        ).flatten(0, 1)
+                        outputs.append((output, expected, dense))
+                self.assertEqual(addresses[0], addresses[1])
+                for output, expected, dense in outputs:
+                    torch.testing.assert_close(output[:active_tokens], expected, atol=0, rtol=0)
+                    torch.testing.assert_close(
+                        output[:active_tokens].cpu().float(), dense, atol=0.02, rtol=0
+                    )
+                    torch.testing.assert_close(
+                        output[active_tokens:], torch.zeros_like(output[active_tokens:])
+                    )
+                for name, source in sources.items():
+                    torch.testing.assert_close(source, original[name], atol=0, rtol=0)
+                    torch.testing.assert_close(
+                        layers[name].kv_cache, torch.full_like(layers[name].kv_cache, 19)
+                    )
+                pool.reset()
 
     def _check_two_decode_stages(self, prompt_length: int, *, paged: bool = False) -> None:
         from vllm_mlu import _mlu_ops, mlu_config

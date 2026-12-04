@@ -18,6 +18,11 @@ from vllm_mlu.model_executor.models.sp_utils import set_sp_forward_context
 from vllm_mlu.v1.worker.gpu.model_runner import MLUModelRunner
 
 from vllm_gr.config import GRConfig
+from vllm_gr.config.models import (
+    CONSTRAINT_TABLE_MAX_DECODE_STEPS,
+    ConstraintMode,
+    configured_constraint_mode,
+)
 from vllm_gr.constraints.versioned_table import current_backend
 from vllm_gr.platforms import fence_attention_selection_cache
 from vllm_gr.v1.attention.backends.beam_attn_mlu import MLUPagedBeamKVPool
@@ -35,6 +40,7 @@ from vllm_gr.v1.beam.dispatch import (
     validate_dispatch,
     validate_dispatch_session,
 )
+from vllm_gr.v1.beam.execution_batch import BeamBatchExecutionView
 from vllm_gr.v1.worker.gr_execution import (
     _NOT_A_STAGE_FRAME,
     _dispatch_retirement_frame,
@@ -48,6 +54,12 @@ from vllm_gr.v1.worker.runner import sample_gr_tokens
 
 from .beam_state import MLUBeamState
 from .decode_graph import MLUBeamDecodeGraph
+from .native_decode import (
+    MLUBatchedNativeBeamDecode,
+    MLUNativeBeamDecode,
+    MLUWidePagedBeamDecode,
+    uses_native_decode,
+)
 from .prefill_graph import MLUBeamPrefillGraph
 
 if TYPE_CHECKING:
@@ -61,8 +73,9 @@ class _BeamOwner:
     dispatch: GRDispatchSession
     last_stage: GRStageMetadata
     state: MLUBeamState
-    prompt_blocks: torch.Tensor
+    prompt_blocks: tuple[torch.Tensor, ...]
     protocol_version: int
+    native_prompts: tuple[torch.Tensor, ...] = ()
     logits: torch.Tensor | None = None
     terminal: bool = False
 
@@ -72,13 +85,14 @@ class MLUGRModelRunner(MLUModelRunner):
 
     _gr_ready = False
     _gr_pending_stage_sample = False
-    _gr_attention_execution: MLUBeamKVPool | MLUPagedBeamKVPool | None = None
+    _gr_attention_execution: MLUBeamKVPool | MLUPagedBeamKVPool | MLUNativeBeamDecode | None = None
     _gr_decode_graph: MLUBeamDecodeGraph | None = None
     _gr_prefill_graph: MLUBeamPrefillGraph | None = None
     _gr_owner: _BeamOwner | None = None
     _last_gr_retirement: GRRetireMetadata | None = None
     _load_with_constraints = make_load_model_with_constraint_backend(
         MLUModelRunner.load_model,
+        max_batch=None,
         prepare_backend=lambda runner, backend: runner._warmup_beam_selection(backend),
     )
     sample_tokens = sample_gr_tokens(MLUModelRunner.sample_tokens)
@@ -102,11 +116,20 @@ class MLUGRModelRunner(MLUModelRunner):
 
     @torch.inference_mode()
     def _warmup_beam_selection(self, backend) -> None:
-        width = backend.info.max_top_k
-        state = MLUBeamState(device=self.device, beam_width=width, temperature=0)
-        logits = torch.zeros((width, self.vocab_size), device=self.device, dtype=self.dtype)
-        for step in range(3):
-            failure = state.advance(logits[: 1 if step == 0 else width], backend, item_index=0)
+        gr = GRConfig.from_vllm_config(self.vllm_config)
+        assert gr.beam_max_width is not None
+        width = min(gr.beam_max_width, backend.info.max_top_k)
+        batch = max(gr.deployment.beam_batch_sizes)
+        state = MLUBeamState(
+            device=self.device,
+            beam_width=width,
+            temperature=0,
+            trie_id=0 if backend.info.table_metadata.trie_count > 1 else None,
+            batch_size=batch,
+        )
+        logits = torch.zeros((batch * width, self.vocab_size), device=self.device, dtype=self.dtype)
+        for step in range(CONSTRAINT_TABLE_MAX_DECODE_STEPS):
+            failure = state.advance(logits[:batch] if step == 0 else logits, backend, item_index=0)
             if failure is not None:
                 raise RuntimeError(f"MLU Beam constraint warmup failed: {failure.message}")
 
@@ -129,7 +152,29 @@ class MLUGRModelRunner(MLUModelRunner):
         block_size = self.kv_cache_config.kv_cache_groups[0].kv_cache_spec.block_size
         if tuple(self.kernel_block_sizes) != (block_size,):
             raise RuntimeError("MLU Beam requires one native kernel block per scheduler block")
-        if gr.deployment.mlu_paged_decode:
+        max_batch = max(gr.deployment.beam_batch_sizes)
+        if max_batch > 1:
+            self._gr_attention_execution = MLUBatchedNativeBeamDecode(
+                layers,
+                block_size,
+                self.model_config.max_model_len,
+                gr.beam_max_width,
+                max_batch,
+                num_attention_heads=self.model_config.get_num_attention_heads(self.parallel_config),
+            )
+        elif uses_native_decode(gr.beam_max_width) and gr.deployment.mlu_paged_decode:
+            self._gr_attention_execution = MLUWidePagedBeamDecode(
+                layers,
+                block_size,
+                self.model_config.max_model_len,
+                gr.beam_max_width,
+                self.model_config.get_num_attention_heads(self.parallel_config),
+            )
+        elif uses_native_decode(gr.beam_max_width):
+            self._gr_attention_execution = MLUNativeBeamDecode(
+                layers, block_size, self.model_config.max_model_len
+            )
+        elif gr.deployment.mlu_paged_decode:
             self._gr_attention_execution = MLUPagedBeamKVPool(
                 layers, width=gr.beam_max_width, max_prompt_length=self.model_config.max_model_len
             )
@@ -159,8 +204,13 @@ class MLUGRModelRunner(MLUModelRunner):
             dispatch = validate_dispatch_session(scheduled)
             (stage,) = validate_dispatch(scheduled, session=dispatch)
             request = stage.session_init
-            if request is None or len(request.items) != 1:
-                raise ValueError("MLU Beam Prefill requires one initialized item")
+            if request is None:
+                raise ValueError("MLU Beam Prefill requires an initialized batch")
+            constraint_backend = current_backend(getattr(self, "constraint_backend", None))
+            if constraint_backend is None and (
+                configured_constraint_mode(self._gr_loaded_config) is not ConstraintMode.NONE
+            ):
+                raise RuntimeError("MLU Beam requires an initialized constraint table")
             owner = _BeamOwner(
                 dispatch,
                 stage,
@@ -168,11 +218,35 @@ class MLUGRModelRunner(MLUModelRunner):
                     device=self.device,
                     beam_width=stage.beam_params.beam_width,
                     temperature=stage.beam_params.temperature,
+                    trie_id=(
+                        tuple(item.trie_id for item in request.items)
+                        if constraint_backend is not None
+                        and constraint_backend.info.table_metadata.trie_count > 1
+                        else None
+                    ),
+                    batch_size=len(request.items),
+                    steps=stage.beam_params.max_tokens,
                 ),
                 self._prompt_block_ids(stage),
                 request.protocol_version,
             )
             self._gr_owner = owner
+            if isinstance(self._gr_attention_execution, MLUNativeBeamDecode):
+                requests = {item.req_id: item for item in scheduled.scheduled_new_reqs}
+                prompts = tuple(
+                    torch.as_tensor(
+                        requests[request_id].prompt_token_ids,
+                        dtype=torch.int32,
+                        device=self.device,
+                    )
+                    for request_id in stage.request_ids
+                )
+                if (
+                    tuple(prompt.numel() for prompt in prompts)
+                    != stage.num_prompt_tokens_by_request
+                ):
+                    raise ValueError("MLU Beam native replay requires every complete prompt")
+                owner.native_prompts = prompts
             owner.logits = self._prefill_logits(scheduled, original, *args, **kwargs)
             return
         (stage,) = validate_dispatch(scheduled, previous=owner.last_stage, session=owner.dispatch)
@@ -180,12 +254,21 @@ class MLUGRModelRunner(MLUModelRunner):
         if not owner.terminal:
             owner.logits = self._decode_logits(owner)
 
-    def _prompt_block_ids(self, stage: GRStageMetadata) -> torch.Tensor:
+    def _prompt_block_ids(self, stage: GRStageMetadata) -> tuple[torch.Tensor, ...]:
         block_size = self.kv_cache_config.kv_cache_groups[0].kv_cache_spec.block_size
-        pages = (stage.num_prompt_tokens + block_size - 1) // block_size
-        if stage.kv_blocks is None or len(stage.kv_blocks) != 1 or len(stage.kv_blocks[0]) < pages:
+        pages = tuple(
+            (length + block_size - 1) // block_size for length in stage.num_prompt_tokens_by_request
+        )
+        if (
+            stage.kv_blocks is None
+            or len(stage.kv_blocks) != len(pages)
+            or any(len(row) < count for row, count in zip(stage.kv_blocks, pages, strict=True))
+        ):
             raise ValueError("MLU Beam dispatch does not identify all native prompt KV pages")
-        return torch.tensor(stage.kv_blocks[0][:pages], dtype=torch.int32, device=self.device)
+        return tuple(
+            torch.tensor(row[:count], dtype=torch.int32, device=self.device)
+            for row, count in zip(stage.kv_blocks, pages, strict=True)
+        )
 
     def _prefill_logits(self, scheduled, original, *args, **kwargs) -> torch.Tensor:
         # vLLM 0.33 stages native prefill tokens with a list truth test.
@@ -193,6 +276,13 @@ class MLUGRModelRunner(MLUModelRunner):
         for request in scheduled.scheduled_new_reqs:
             if isinstance(request.prefill_token_ids, np.ndarray):
                 request.prefill_token_ids = request.prefill_token_ids.tolist()
+        pool = self._gr_attention_execution
+        if isinstance(pool, MLUNativeBeamDecode) and not isinstance(
+            pool, MLUBatchedNativeBeamDecode
+        ):
+            cached = scheduled.scheduled_new_reqs[0].num_computed_tokens
+        else:
+            cached = 0
         graph = self._gr_prefill_graph
         with graph.wrap(self.model) if graph is not None else nullcontext():
             result = original(self, scheduled, *args, **kwargs)
@@ -201,21 +291,64 @@ class MLUGRModelRunner(MLUModelRunner):
         if result is not None or native is None or native.hidden_states is None:
             raise RuntimeError("MLU native Prefill must return one pending hidden-state batch")
         batch = native.input_batch
-        if tuple(batch.req_ids) != self._gr_owner.last_stage.request_ids or (
-            batch.logits_indices.numel() != 1
+        owner = self._gr_owner
+        request_ids = owner.last_stage.request_ids
+        native_order = tuple(batch.req_ids)
+        indices = batch.logits_indices
+        if (
+            len(native_order) != len(request_ids)
+            or set(native_order) != set(request_ids)
+            or indices.numel() != len(request_ids)
         ):
-            raise ValueError("MLU Beam Prefill must project one final query row")
+            raise ValueError("MLU Beam Prefill must project one final query row per request")
+        if native_order != request_ids:
+            # Native V2 can reorder cached and cold requests in a mixed batch.
+            order = torch.tensor(
+                [native_order.index(request_id) for request_id in request_ids],
+                device=indices.device,
+            )
+            indices = indices.index_select(0, order)
         self.postprocess_num_computed_tokens(batch)
-        return self.model.compute_logits(native.hidden_states[batch.logits_indices]).contiguous()
+        if isinstance(pool, MLUBatchedNativeBeamDecode):
+            # Native Prefill can choose a different BF16 kernel for ragged
+            # batches and cache hits. Calibrate root scores in each prompt's
+            # cold geometry after recording the native cache progress.
+            return torch.cat(
+                [
+                    pool.score(self, prompt, prefixes[:1], 1)
+                    for prompt, prefixes in zip(
+                        owner.native_prompts, owner.state.batch_prefixes, strict=True
+                    )
+                ]
+            )
+        if cached and isinstance(pool, MLUNativeBeamDecode):
+            if not owner.native_prompts:
+                raise RuntimeError("MLU native Beam Prefill requires the admitted prompt")
+            return pool.score(self, owner.native_prompts[0], owner.state.active_prefixes, 1)
+        return self.model.compute_logits(native.hidden_states[indices]).contiguous()
 
     def _decode_logits(self, owner: _BeamOwner) -> torch.Tensor:
         stage, state = owner.last_stage, owner.state
         if stage.kind is not GRStageKind.DECODE or stage.decode_step is None:
             raise RuntimeError("MLU GR Decode requires initialized attention and a Decode frame")
         pool = self._gr_attention_execution
+        if isinstance(pool, MLUBatchedNativeBeamDecode):
+            return pool.score_batch(
+                self,
+                owner.native_prompts,
+                state.batch_prefixes,
+                state.active_mask,
+                state.active_counts,
+            )
+        if isinstance(pool, MLUNativeBeamDecode):
+            if not owner.native_prompts:
+                raise RuntimeError("MLU native Beam Decode requires the admitted prompt")
+            return pool.score(
+                self, owner.native_prompts[0], state.active_prefixes, state.beam_width
+            )
         if stage.decode_step == 0 and isinstance(pool, MLUPagedBeamKVPool):
             # Pack the current owner's prompt before graph capture or replay.
-            pool.prepare_prompt(owner.prompt_blocks, stage.num_prompt_tokens)
+            pool.prepare_prompt(owner.prompt_blocks[0], stage.num_prompt_tokens)
         positions = torch.full(
             (state.beam_width,),
             stage.num_prompt_tokens + stage.decode_step,
@@ -228,7 +361,7 @@ class MLUGRModelRunner(MLUModelRunner):
         hidden = forward(
             state.input_ids,
             positions,
-            owner.prompt_blocks,
+            owner.prompt_blocks[0],
             stage.num_prompt_tokens,
             state.active_mask,
             stage.decode_step + 1,
@@ -245,7 +378,7 @@ class MLUGRModelRunner(MLUModelRunner):
         suffix_length: int,
     ) -> torch.Tensor:
         pool = self._gr_attention_execution
-        if pool is None:
+        if pool is None or isinstance(pool, MLUNativeBeamDecode):
             raise RuntimeError("MLU GR Decode requires initialized attention")
         width = input_ids.numel()
         with (
@@ -268,7 +401,7 @@ class MLUGRModelRunner(MLUModelRunner):
         if owner is None or grammar_output is not None:
             raise RuntimeError("MLU Beam sampling requires a pending stage and no native grammar")
         stage = owner.last_stage
-        (request_id,) = stage.request_ids
+        request_ids = stage.request_ids
         terminal_result = None
         produced = 0
         if not owner.terminal:
@@ -276,7 +409,10 @@ class MLUGRModelRunner(MLUModelRunner):
             if logits is None:
                 raise RuntimeError("MLU Beam sampling has no pending logits")
             failure = owner.state.advance(
-                logits, current_backend(self.constraint_backend), item_index=0
+                logits,
+                current_backend(getattr(self, "constraint_backend", None)),
+                item_index=0,
+                execution=BeamBatchExecutionView.from_stage_metadata(stage),
             )
             owner.terminal = failure is not None or stage.is_last_stage
             if failure is not None:
@@ -286,16 +422,28 @@ class MLUGRModelRunner(MLUModelRunner):
             else:
                 produced = 1
                 if stage.is_last_stage:
-                    sequences = owner.state.final_sequences(stage.output_options)
-                    output = BeamBatchOutput((BeamRequestOutput(0, request_id, sequences),))
+                    output = BeamBatchOutput(
+                        tuple(
+                            BeamRequestOutput(
+                                index,
+                                request_id,
+                                owner.state.final_sequences(stage.output_options, item_index=index),
+                            )
+                            for index, request_id in enumerate(request_ids)
+                        )
+                    )
                     terminal_result = BeamBatchResult(
                         owner.protocol_version, stage.session_id, output, None
                     )
                 elif stage.kind is GRStageKind.DECODE:
-                    self._gr_attention_execution.reorder(
-                        owner.state.parent_ids, owner.state.active_mask
-                    )
-        out = ModelRunnerOutput([request_id], {request_id: 0}, [[0] if produced else []])
+                    pool = self._gr_attention_execution
+                    if pool is not None and not isinstance(pool, MLUNativeBeamDecode):
+                        pool.reorder(owner.state.parent_ids, owner.state.active_mask)
+        out = ModelRunnerOutput(
+            list(request_ids),
+            {request_id: index for index, request_id in enumerate(request_ids)},
+            [[0] if produced else [] for _ in request_ids],
+        )
         receipt = GRWorkerResult(
             stage.session_id,
             stage.dispatch_id,
@@ -333,9 +481,12 @@ class MLUGRModelRunner(MLUModelRunner):
         ):
             raise ValueError("Stale MLU Beam retirement identity")
         else:
+            scheduled.finished_req_ids.update(owner.last_stage.request_ids)
             self.finish_requests(scheduled)
             self.free_states(scheduled)
-            self._gr_attention_execution.reset()
+            pool = self._gr_attention_execution
+            if pool is not None and not isinstance(pool, MLUNativeBeamDecode):
+                pool.reset()
             torch.mlu.current_stream(self.device).synchronize()
             self._gr_owner = None
             self._last_gr_retirement = retirement

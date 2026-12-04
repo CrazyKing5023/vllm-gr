@@ -10,12 +10,23 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
+from vllm.forward_context import get_forward_context
 from vllm_mlu.compilation.mlu_graph import preserve_pinned_memory
 
+from vllm_gr.v1.attention.backends.beam_attn_mlu import (
+    _ACTIVE_DECODE,
+    _PackedSuffixContext,
+    _PagedSuffixContext,
+    _RaggedPackedSuffixContext,
+)
+
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Hashable
 
 _MAX_PROMPT_LENGTHS = 4
+# Four different prompt lengths can each have a full and a remainder wave
+# at both suffix depths. Keep one warmed batch resident across requests.
+_MAX_SCORING_SHAPES = 16
 
 
 @dataclass(slots=True)
@@ -28,8 +39,53 @@ class _DecodeReplay:
     hidden: torch.Tensor
 
 
+@dataclass(slots=True)
+class _ScoringReplay:
+    graph: torch.mlu.MLUGraph
+    input_ids: torch.Tensor
+    positions: torch.Tensor
+    hidden: torch.Tensor
+    forward: Callable[..., torch.Tensor]
+    # In paged scoring these bindings include per-shape block and offset
+    # tensors that would otherwise be released when the capture scope exits.
+    bindings: _PagedSuffixContext | _PackedSuffixContext | _RaggedPackedSuffixContext
+
+
+def _scoring_layout(
+    frame: _PagedSuffixContext | _PackedSuffixContext | _RaggedPackedSuffixContext,
+) -> tuple:
+    if isinstance(frame, _PagedSuffixContext):
+        # Layout is derived solely from the pool maps and this geometry.
+        # The first call's tensors are kept alive by _ScoringReplay.
+        return (type(frame), id(frame.layers), frame.slots, frame.kv_length, frame.requests)
+
+    storage = (
+        id(frame.prefixes),
+        frame.staging.data_ptr(),
+        frame.query_offsets.data_ptr(),
+        frame.kv_offsets.data_ptr(),
+    )
+    if isinstance(frame, _PackedSuffixContext):
+        return (
+            type(frame),
+            storage,
+            frame.prompt_length,
+            frame.suffix_length,
+            frame.requests,
+            frame.query_tile.data_ptr() if frame.query_tile is not None else None,
+        )
+    return (
+        type(frame),
+        storage,
+        frame.prompt_groups,
+        frame.suffix_length,
+        frame.active_rows.data_ptr(),
+        frame.query_tile.data_ptr() if frame.query_tile is not None else None,
+    )
+
+
 class MLUBeamDecodeGraph:
-    """Cache both suffix stages for a bounded set of exact prompt lengths."""
+    """Cache Decode graphs for a bounded set of exact prompt and scorer shapes."""
 
     def __init__(
         self,
@@ -42,7 +98,11 @@ class MLUBeamDecodeGraph:
         self._forward = forward
         self._capture_stream = torch.mlu.Stream(device=device)
         self._entries: OrderedDict[int, dict[int, _DecodeReplay]] = OrderedDict()
+        self._scoring: OrderedDict[tuple, _ScoringReplay] = OrderedDict()
         self._replayed: Counter[tuple[int, int]] = Counter()
+        self._fallback: Counter[str] = Counter()
+        self._scoring_captures = 0
+        self._scoring_replays = 0
         self._captures = 0
         self._evictions = 0
         self._replays = 0
@@ -99,6 +159,66 @@ class MLUBeamDecodeGraph:
         self._replays += 1
         return entry.hidden
 
+    def run_scoring(
+        self,
+        key: Hashable,
+        forward: Callable[..., torch.Tensor],
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> torch.Tensor:
+        """Capture the suffix model forward after eager native prefix seeding.
+
+        The caller enters the packed or paged suffix context on every call so
+        mutable pool offsets and masks are updated. Native fallback scoring
+        does not have this fixed-address contract and stays eager.
+        """
+        frame = _ACTIVE_DECODE.get()
+        if (
+            not isinstance(
+                frame, (_PagedSuffixContext, _PackedSuffixContext, _RaggedPackedSuffixContext)
+            )
+            or get_forward_context().attn_metadata is not None
+        ):
+            self._fallback["scoring_layout"] += 1
+            return forward(input_ids=input_ids, positions=positions)
+        signature = (
+            key,
+            id(forward),
+            _scoring_layout(frame),
+            input_ids.shape,
+            input_ids.stride(),
+            input_ids.dtype,
+            positions.shape,
+            positions.stride(),
+            positions.dtype,
+        )
+        entry = self._scoring.get(signature)
+        if entry is None:
+            if len(self._scoring) == _MAX_SCORING_SHAPES:
+                torch.mlu.current_stream(self._device).synchronize()
+                _, victim = self._scoring.popitem(last=False)
+                victim.graph.reset()
+                self._evictions += 1
+            forward(input_ids=input_ids, positions=positions)
+            graph = torch.mlu.MLUGraph()
+            static_ids = input_ids.clone()
+            static_positions = positions.clone()
+            with preserve_pinned_memory(), torch.mlu.graph(graph, stream=self._capture_stream):
+                hidden = forward(input_ids=static_ids, positions=static_positions)
+            entry = self._scoring[signature] = _ScoringReplay(
+                graph, static_ids, static_positions, hidden, forward, frame
+            )
+            self._captures += 1
+            self._scoring_captures += 1
+        else:
+            entry.input_ids.copy_(input_ids)
+            entry.positions.copy_(positions)
+            self._scoring.move_to_end(signature)
+        entry.graph.replay()
+        self._replays += 1
+        self._scoring_replays += 1
+        return entry.hidden
+
     def status(self) -> dict:
         return {
             "captured": {
@@ -109,7 +229,12 @@ class MLUBeamDecodeGraph:
             "captures": self._captures,
             "evictions": self._evictions,
             "replays": self._replays,
-            "fallback": {},
+            "fallback": dict(self._fallback),
+            "scoring": {
+                "entries": len(self._scoring),
+                "captures": self._scoring_captures,
+                "replays": self._scoring_replays,
+            },
         }
 
     def _release(self, prompt_length: int) -> None:
@@ -120,7 +245,10 @@ class MLUBeamDecodeGraph:
             self._replayed.pop((prompt_length, suffix), None)
 
     def close(self) -> None:
-        if self._entries:
+        if self._entries or self._scoring:
             torch.mlu.current_stream(self._device).synchronize()
         for length in tuple(self._entries):
             self._release(length)
+        for entry in self._scoring.values():
+            entry.graph.reset()
+        self._scoring.clear()

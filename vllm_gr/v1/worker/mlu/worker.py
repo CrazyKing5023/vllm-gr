@@ -58,30 +58,53 @@ class MLUGRWorker(MLUWorker):
         available = super().determine_available_memory()
         gr = GRConfig.from_vllm_config(self.vllm_config)
         width = gr.beam_max_width
-        if (
-            not gr.deployment.mlu_paged_decode
-            or width is None
-            or self.cache_config.kv_cache_memory_bytes
-        ):
+        if width is None or self.cache_config.kv_cache_memory_bytes:
             return available
 
-        from vllm_gr.v1.attention.backends.beam_attn_mlu import MLUPagedBeamKVPool
-
-        workspace = MLUPagedBeamKVPool.estimate_device_bytes(
-            self.get_kv_cache_spec(), width, self.model_config.max_model_len
+        from .native_decode import (
+            MLUBatchedNativeBeamDecode,
+            MLUNativeBeamDecode,
+            MLUWidePagedBeamDecode,
+            uses_native_decode,
         )
+
+        max_batch = max(gr.deployment.beam_batch_sizes)
+        if max_batch > 1:
+            workspace = MLUBatchedNativeBeamDecode.estimate_batched_device_bytes(
+                self.get_kv_cache_spec(),
+                width,
+                max_batch,
+                self.model_config.max_model_len,
+                num_attention_heads=self.model_config.get_num_attention_heads(self.parallel_config),
+            )
+        elif uses_native_decode(width) and gr.deployment.mlu_paged_decode:
+            workspace = MLUWidePagedBeamDecode.estimate_wide_device_bytes(
+                self.get_kv_cache_spec(),
+                width,
+                self.model_config.max_model_len,
+                self.model_config.get_num_attention_heads(self.parallel_config),
+            )
+        elif uses_native_decode(width):
+            workspace = MLUNativeBeamDecode.estimate_device_bytes(
+                self.get_kv_cache_spec(), self.model_config.max_model_len
+            )
+        elif gr.deployment.mlu_paged_decode:
+            from vllm_gr.v1.attention.backends.beam_attn_mlu import MLUPagedBeamKVPool
+
+            workspace = MLUPagedBeamKVPool.estimate_device_bytes(
+                self.get_kv_cache_spec(), width, self.model_config.max_model_len
+            )
+        else:
+            return available
         available -= workspace
         if available <= 0:
             raise ValueError(
-                f"MLU paged Beam workspace requires {workspace} bytes within the KV memory budget"
+                f"MLU Beam Decode workspace requires {workspace} bytes within the KV memory budget"
             )
         self.available_kv_cache_memory_bytes -= workspace
         self.block_memory -= workspace
         self.peak_memory += workspace
         # Native vLLM uses this value for its persisted KV startup plan.
         self.peak_activation_memory += workspace
-        logger.info("Reserved %d bytes from native KV memory for paged Beam Decode", workspace)
+        logger.info("Reserved %d bytes from native KV memory for Beam Decode", workspace)
         return available
-
-    def reload_trie(self, path: str, version: str) -> dict:
-        raise ValueError("MLU GR requires an engine restart to load a new catalog")

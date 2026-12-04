@@ -16,12 +16,15 @@ import torch
 from vllm.forward_context import get_forward_context
 from vllm_mlu.compilation.mlu_graph import preserve_pinned_memory
 from vllm_mlu.v1.attention.backends.tmo_flash_attn import TMOFlashAttentionMetadata
+from vllm_mlu.v1.attention.backends.utils import MLUCommonAttentionMetadata
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
 _MAX_SHAPES = 4
 _MAX_HOST_METADATA_ITEMS = 256
+
+_PrefillShape = tuple[int, int, str] | tuple[int, int, str, int, int]
 
 
 class _UnsupportedPrefillMetadata(ValueError):
@@ -31,9 +34,29 @@ class _UnsupportedPrefillMetadata(ValueError):
 class _ForwardLayout:
     """Keep captured pointers alive and compare host metadata by value."""
 
-    def __init__(self) -> None:
+    def __init__(self, attention: dict) -> None:
         self.tensors: list[torch.Tensor] = []
         self.host_buffers: list[tuple[np.ndarray | torch.Tensor, tuple]] = []
+        self.chunk_offsets: list[torch.Tensor] = []
+        self._chunk_offset_ids: set[int] = set()
+        common = attention.get("common_metadata")
+        self._tmo_common_metadata = None
+        if type(common) is MLUCommonAttentionMetadata and all(
+            type(metadata) is TMOFlashAttentionMetadata
+            for name, metadata in attention.items()
+            if name != "common_metadata"
+        ):
+            self._tmo_common_metadata = common
+        for metadata in attention.values():
+            if isinstance(metadata, TMOFlashAttentionMetadata):
+                chunk = metadata.chunk_fa_metadata
+                if chunk is not None:
+                    # The vendor builder computes these two read-only offsets
+                    # into fresh storage for each native chunked Prefill.
+                    prefill = chunk.prefill_ctx
+                    self._chunk_offset_ids.update(
+                        (id(prefill.cu_seqlens_q), id(prefill.cu_seqlens_kv))
+                    )
         self._tensor_layout: dict[int, tuple] = {}
         self._objects: dict[int, tuple] = {}
 
@@ -62,7 +85,13 @@ class _ForwardLayout:
                     if hasattr(value, "__dict__")
                     else ((field.name, getattr(value, field.name)) for field in fields(value))
                 )
-                existing = tuple((name, self.describe(item)) for name, item in attributes)
+                # TMO consumes request geometry and native block/slot mappings.
+                # The scheduler's host request IDs are unused by its forward.
+                existing = tuple(
+                    (name, self.describe(item))
+                    for name, item in attributes
+                    if name != "req_idx" or value is not self._tmo_common_metadata
+                )
                 self._objects[id(value)] = existing
             return existing
         raise _UnsupportedPrefillMetadata(type(value).__name__)
@@ -72,8 +101,12 @@ class _ForwardLayout:
         if signature is not None:
             return signature
         if tensor.device.type == "mlu":
-            self.tensors.append(tensor)
-            contents = (tensor.data_ptr(), tensor.stride())
+            if id(tensor) in self._chunk_offset_ids:
+                contents = ("chunk_offsets", len(self.chunk_offsets), tensor.stride())
+                self.chunk_offsets.append(tensor)
+            else:
+                self.tensors.append(tensor)
+                contents = (tensor.data_ptr(), tensor.stride())
         elif tensor.device.type == "cpu" and tensor.numel() <= _MAX_HOST_METADATA_ITEMS:
             contents = _host_contents(tensor)
             self.host_buffers.append((tensor, contents))
@@ -106,8 +139,8 @@ class MLUBeamPrefillGraph:
     def __init__(self, device: torch.device) -> None:
         self._device = device
         self._stream = torch.mlu.Stream(device=device)
-        self._entries: OrderedDict[tuple[int, int, str], _PrefillReplay] = OrderedDict()
-        self._replayed: Counter[tuple[int, int, str]] = Counter()
+        self._entries: OrderedDict[_PrefillShape, _PrefillReplay] = OrderedDict()
+        self._replayed: Counter[_PrefillShape] = Counter()
         self._fallback: Counter[str] = Counter()
         self._captures = 0
         self._replays = 0
@@ -145,8 +178,13 @@ class MLUBeamPrefillGraph:
             self._fallback["attention_layout"] += 1
             return forward(**inputs)
 
-        key = first.max_seq_len, first.max_query_len, str(first.infer_mode)
-        layout = _ForwardLayout()
+        key: _PrefillShape = first.max_seq_len, first.max_query_len, str(first.infer_mode)
+        requests = first.query_start_loc.numel() - 1
+        if requests > 1:
+            # Distinct atomic batch sizes and actual query extents may have
+            # identical per-request maxima. Do not alias those graph entries.
+            key = (*key, requests, first.num_actual_tokens)
+        layout = _ForwardLayout(attention)
         try:
             signature = (
                 tuple((name, layout.describe(value)) for name, value in inputs.items()),
@@ -179,6 +217,13 @@ class MLUBeamPrefillGraph:
         ):
             self._fallback["changed_host_buffers"] += 1
             return forward(**inputs)
+        else:
+            # Refresh vendor-generated offsets in the captured storage. The
+            # remaining metadata still points at the same native Runner buffers.
+            for captured, current in zip(
+                entry.bindings.chunk_offsets, layout.chunk_offsets, strict=True
+            ):
+                captured.copy_(current)
 
         self._entries.move_to_end(key)
         entry.graph.replay()
@@ -189,16 +234,14 @@ class MLUBeamPrefillGraph:
     def status(self) -> dict:
         return {
             "captured": [list(key) for key in self._entries],
-            "replayed": {
-                f"{seq}:{query}:{kind}": n for (seq, query, kind), n in self._replayed.items()
-            },
+            "replayed": {":".join(map(str, shape)): n for shape, n in self._replayed.items()},
             "captures": self._captures,
             "replays": self._replays,
             "evictions": self._evictions,
             "fallback": dict(self._fallback),
         }
 
-    def _release(self, key: tuple[int, int, str]) -> None:
+    def _release(self, key: _PrefillShape) -> None:
         entry = self._entries.pop(key)
         entry.graph.reset()
         self._replayed.pop(key, None)

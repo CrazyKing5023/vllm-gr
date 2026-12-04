@@ -73,7 +73,7 @@ class DeploymentOptions:
     prefix_calibration_path: str | None = None
     trie_retention_seconds: float = 60
     mlu_paged_decode: bool = False
-    """Use single-pass paged Beam Decode on a supported MLU profile."""
+    """Use shared paged KV for Beam Decode on a supported MLU profile."""
 
     @classmethod
     def from_mapping(cls, data: Mapping) -> DeploymentOptions:

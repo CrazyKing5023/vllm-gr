@@ -31,7 +31,7 @@ from vllm_gr.config.parser import (
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
 
-@pytest.mark.parametrize("backend", ["cuda", "npu"])  # type: ignore[misc]
+@pytest.mark.parametrize("backend", ["cuda", "npu", "mlu"])  # type: ignore[misc]
 def test_decode_gate_configuration_reaches_public_loader(
     backend: str,
     tmp_path: Path,
@@ -49,12 +49,16 @@ def test_decode_gate_configuration_reaches_public_loader(
     overrides = build_gr_overrides(tmp_path / "model", tmp_path / "triples", artifact, backend)
     config = load_gr_config(overrides=overrides)
     assert config.constraint is not None and config.constraint.table is not None
-    assert config.constraint.table.backend.value == backend
+    assert config.constraint.table.backend.value == ("platform" if backend == "mlu" else backend)
     assert config.constraint.table.artifact_digest == digests[0]
     assert config.constraint.table.tokenizer_digest == digests[1]
     assert config.beam_max_width == 128
     assert config.deployment.candidate_width == (128, 128, 128)
     assert config.beam_graph_enabled is (backend == "cuda")
+    if backend == "mlu":
+        assert config.deployment.beam_batch_sizes == (1,)
+        assert not config.deployment.prefill_graph_enabled
+        assert not config.deployment.mlu_paged_decode
 
 
 def test_native_sid_stage_config_requires_explicit_worker_decision(tmp_path: Path) -> None:

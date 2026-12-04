@@ -21,7 +21,9 @@ from vllm_gr.config.models import (
     ConstraintTableSpec,
 )
 from vllm_gr.constraints.artifact import save_constraint_table_artifact
+from vllm_gr.constraints.artifact_compiler import ConstraintTableArtifactCompiler
 from vllm_gr.constraints.backend import INVALID_LOGIT, ConstraintMetadata
+from vllm_gr.constraints.json_compiler import compile_relations_json
 from vllm_gr.constraints.loader import load_constraint_backend
 from vllm_gr.constraints.mlu_backend import MLUConstraintBackend
 from vllm_gr.constraints.table import ConstraintTable, ConstraintTableMetadata
@@ -78,13 +80,21 @@ class TestMLUConstraintBackend(unittest.TestCase):
         self.addCleanup(self.backend.close)
 
     def _metadata(
-        self, prefixes: list[list[int]], temperatures: torch.Tensor, step: int, top_k: int
+        self,
+        prefixes: list[list[int]],
+        temperatures: torch.Tensor,
+        step: int,
+        top_k: int,
+        trie_ids: list[int] | None = None,
     ) -> ConstraintMetadata:
         return ConstraintMetadata(
             torch.tensor(prefixes, device=self.device, dtype=torch.int32),
             temperatures.to(self.device),
             step,
             top_k,
+            torch.tensor(trie_ids, device=self.device, dtype=torch.int32)
+            if trie_ids is not None
+            else None,
         )
 
     def _check_selection(
@@ -97,6 +107,7 @@ class TestMLUConstraintBackend(unittest.TestCase):
         expected: list[list[int]],
         *,
         backend: MLUConstraintBackend | None = None,
+        trie_ids: list[int] | None = None,
     ) -> None:
         expected_ids = torch.zeros((len(expected), top_k), dtype=torch.int32)
         expected_mask = torch.zeros_like(expected_ids, dtype=torch.bool)
@@ -108,18 +119,19 @@ class TestMLUConstraintBackend(unittest.TestCase):
         expected_scores = expected_scores.gather(1, expected_ids.long())
         expected_scores.masked_fill_(~expected_mask, INVALID_LOGIT)
 
-        metadata = self._metadata(prefixes, temperatures, step, top_k)
+        metadata = self._metadata(prefixes, temperatures, step, top_k, trie_ids)
         device_logits = logits.to(self.device)
         backend = self.backend if backend is None else backend
-        # Ingress has no explicit trie_ids. The hot path must avoid converting
-        # device tensors to host arrays or host scalars.
+        # The hot path must avoid converting device tensors to host data.
+        # When present, selectors have already passed EngineCore admission.
         forbidden = AssertionError("selection synchronized or copied a device tensor to Host")
+        select = backend.select if trie_ids is None else backend.select_admitted
         with (
             patch.object(torch.Tensor, "cpu", side_effect=forbidden),
             patch.object(torch.Tensor, "item", side_effect=forbidden),
             patch.object(torch.Tensor, "__bool__", side_effect=forbidden),
         ):
-            actual = backend.select(device_logits, metadata)
+            actual = select(device_logits, metadata)
         torch.testing.assert_close(actual.token_ids.cpu(), expected_ids)
         torch.testing.assert_close(actual.valid_mask.cpu(), expected_mask)
         torch.testing.assert_close(actual.logprobs.cpu(), expected_scores, atol=1e-3, rtol=1e-4)
@@ -135,6 +147,48 @@ class TestMLUConstraintBackend(unittest.TestCase):
         self._check_selection(
             logits, [[-1, -1, -1], [4, 3, 2]], torch.tensor([0.0, 2.0]), 0, 2, [[0, 1], [0, 1]]
         )
+
+    def test_multi_trie_keeps_overlapping_prefixes_isolated_at_every_step(self) -> None:
+        tokenizer = SimpleNamespace(convert_tokens_to_ids=lambda tokens: list(map(int, tokens)))
+        compiler = ConstraintTableArtifactCompiler(
+            tokenizer, 8, tokenizer_digest="sha256:" + "0" * 64
+        )
+        table = compiler.compile_tries(
+            [
+                compile_relations_json([["1", "2", "4"], ["1", "3", "7"]]),
+                compile_relations_json([["1", "2", "5"], ["1", "6", "0"], ["4", "6", "3"]]),
+            ]
+        )
+        backend = MLUConstraintBackend(table, device=self.device, max_rows=4, max_top_k=3)
+        self.addCleanup(backend.close)
+        logits = torch.arange(8, dtype=torch.float32).repeat(3, 1)
+        temperatures = torch.ones(1)
+        for step, prefixes, expected in (
+            (0, [[-1, -1, -1]] * 3, [[1], [4, 1], [4, 1]]),
+            (1, [[1, -1, -1]] * 3, [[3, 2], [6, 2], [6, 2]]),
+            (2, [[1, 2, -1], [1, 2, -1], [1, 3, -1]], [[4], [5], []]),
+        ):
+            with self.subTest(step=step):
+                self._check_selection(
+                    logits,
+                    prefixes,
+                    temperatures,
+                    step,
+                    3,
+                    expected,
+                    backend=backend,
+                    trie_ids=[0, 1, 1],
+                )
+        for invalid_ids, message in (
+            ([0, -1, 1], "trie_id is outside"),
+            ([0, 2, 1], "trie_id is outside"),
+            (None, "multi-trie selection requires trie_ids"),
+        ):
+            with self.subTest(invalid_ids=invalid_ids), self.assertRaisesRegex(ValueError, message):
+                backend.select(
+                    logits.to(self.device),
+                    self._metadata([[-1, -1, -1]] * 3, temperatures, 0, 3, invalid_ids),
+                )
 
     def test_step_one_sparse_invalid_and_missing_prefixes(self) -> None:
         prefixes = [[token, -1, -1] for token in (0, 1, _HIGH_TOKEN, 3, -1, _VOCAB_SIZE)]
