@@ -142,10 +142,13 @@ def apply_scheduler_patch():
         def patched_add_request(self, request):
             batch_request = getattr(request, "gr_batch_request", None)
             sessions = getattr(self, "_gr_v1_sessions", {})
-            if (batch_request is None and sessions) or (
-                batch_request is not None
-                and any(
-                    getattr(r, "gr_batch_request", None) is None for r in self.requests.values()
+            if not getattr(self, "supports_gr_native_interleave", False) and (
+                (batch_request is None and sessions)
+                or (
+                    batch_request is not None
+                    and any(
+                        getattr(r, "gr_batch_request", None) is None for r in self.requests.values()
+                    )
                 )
             ):
                 raise GRAdmissionError(

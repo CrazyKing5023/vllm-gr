@@ -116,6 +116,20 @@ class MLUGRPlatform(GRPlatform, MLUPlatform):
         max_batch_size = max(batch_sizes)
         if max_batch_size > 1 and not deployment.mlu_paged_decode:
             raise ValueError("MLU GR B>1 requires gr.mlu_paged_decode: true")
+        parallel = getattr(config, "parallel_config", None)
+        tp = getattr(parallel, "tensor_parallel_size", 1)
+        quantization = getattr(config.model_config, "quantization", None)
+        if (tp > 1 or quantization is not None) and (
+            tp not in (1, 2)
+            or (tp > 1 and quantization is not None)
+            or quantization not in (None, "awq_mlu")
+            or config.model_config.hf_config.model_type != "qwen3"
+            or max_batch_size > 1
+            or gr.beam_graph_enabled
+        ):
+            raise ValueError(
+                "MLU GR TP=2 and AWQ each require a single-request eager Qwen3 profile"
+            )
         if not 1 <= gr.beam_max_decode_steps <= CONSTRAINT_TABLE_MAX_DECODE_STEPS or (
             not unconstrained and gr.beam_max_decode_steps != CONSTRAINT_TABLE_MAX_DECODE_STEPS
         ):

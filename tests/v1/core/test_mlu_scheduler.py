@@ -50,3 +50,25 @@ class TestMLUScheduler(TestCase):
                 self.assertRaisesRegex(RuntimeError, "batch queue with at least two slots"),
             ):
                 check(queue, declared_size)
+
+    def test_native_admission_keeps_requests_behind_waiting_beam_hidden(self) -> None:
+        from vllm_gr.v1.core.sched.beam_async_scheduler import gr_admission
+        from vllm_gr.v1.core.sched.beam_session import GRResourceStatus
+
+        queued = deque(
+            SimpleNamespace(request_id=name) for name in ("native-first", "beam", "native-last")
+        )
+        scheduler = SimpleNamespace(
+            waiting=queued,
+            running=[],
+            supports_gr_native_interleave=True,
+            _gr_v1_request_sessions={"beam": "session"},
+            _gr_v1_sessions={"session": SimpleNamespace(resource_status=GRResourceStatus.WAITING)},
+        )
+        with gr_admission(scheduler):
+            self.assertEqual([item.request_id for item in scheduler.waiting], ["native-first"])
+        self.assertIs(scheduler.waiting, queued)
+        scheduler.running.append(queued.popleft())
+        with gr_admission(scheduler):
+            self.assertFalse(scheduler.waiting)
+        self.assertEqual([item.request_id for item in scheduler.waiting], ["beam", "native-last"])

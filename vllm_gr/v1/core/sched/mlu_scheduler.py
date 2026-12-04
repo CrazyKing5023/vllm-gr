@@ -22,6 +22,7 @@ class MLUGRAsyncScheduler(AsyncScheduler):
     """Keep the vendor scheduling pass and add GR admission and output metadata."""
 
     schedule = wrap_gr_schedule(AsyncScheduler.schedule)
+    supports_gr_native_interleave = True
 
     @staticmethod
     def validate_gr_batch_queue(batch_queue: deque[Any] | None, batch_queue_size: int) -> None:

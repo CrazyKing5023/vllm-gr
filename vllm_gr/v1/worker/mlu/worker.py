@@ -12,6 +12,7 @@ from vllm_mlu.v1.worker.gpu_worker import MLUWorker
 
 from vllm_gr.config import GRConfig
 from vllm_gr.platforms import get_current_gr_platform, install_gr_platform_on_worker
+from vllm_gr.v1.worker.hot_update import reload_trie
 
 logger = init_logger(__name__)
 
@@ -108,3 +109,9 @@ class MLUGRWorker(MLUWorker):
         self.peak_activation_memory += workspace
         logger.info("Reserved %d bytes from native KV memory for Beam Decode", workspace)
         return available
+
+    def reload_trie(self, path: str, version: str) -> dict:
+        runner = self.model_runner
+        if runner._gr_owner is not None or runner._gr_pending_stage_sample:
+            raise ValueError("Drain active MLU Beam work before reloading its Trie")
+        return reload_trie(self, path, version)
