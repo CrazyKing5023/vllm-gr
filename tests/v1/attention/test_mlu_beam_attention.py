@@ -422,6 +422,167 @@ class TestMLUBeamAttention(unittest.TestCase):
                 pool.reset()
 
     @torch.inference_mode()
+    def test_long_paged_tail_matches_packed_for_partial_waves(self) -> None:
+        from vllm_mlu import _mlu_ops, mlu_config
+
+        from vllm_gr.v1.attention.backends.beam_attn_mlu import (
+            MLUBeamAttentionImpl,
+            MLULongPagedTailKVPool,
+        )
+
+        device = torch.device("mlu", torch.mlu.current_device())
+        prefix_length, retained_queries, width = 992, 160, 4
+        tile_tokens = width * (prefix_length + 34)
+        names = ("model.layers.0.self_attn.attn", "model.layers.1.self_attn.attn")
+        cache = torch.full(
+            (prefix_length // _BLOCK_SIZE, _KV_HEADS, _BLOCK_SIZE, 2 * _HEAD_SIZE),
+            19,
+            device=device,
+            dtype=torch.bfloat16,
+        )
+        with patch.object(mlu_config, "_MLU_CONFIG", mlu_config.MluConfig()):
+            impl = MLUBeamAttentionImpl(
+                num_heads=_QUERY_HEADS,
+                head_size=_HEAD_SIZE,
+                scale=_SCALE,
+                num_kv_heads=_KV_HEADS,
+                alibi_slopes=None,
+                sliding_window=None,
+                kv_cache_dtype="auto",
+            )
+        impl.prefill_compute_dtype = torch.float32
+        layers = {
+            name: SimpleNamespace(layer_name=name, impl=impl, kv_cache=cache) for name in names
+        }
+        spec = SimpleNamespace(
+            block_size=_BLOCK_SIZE,
+            page_size_bytes=cache[0].nbytes,
+            head_size=_HEAD_SIZE,
+            dtype=cache.dtype,
+        )
+        kwargs = {
+            "max_prompt_length": prefix_length,
+            "tile_tokens": tile_tokens,
+            "full_query_heads": _QUERY_HEADS,
+            "retained_prefix_queries": retained_queries,
+        }
+        paged = MLULongPagedTailKVPool(layers, **kwargs)
+        self.assertEqual(
+            paged.device_bytes, paged.estimate_device_bytes(dict.fromkeys(names, spec), **kwargs)
+        )
+        with self.assertRaisesRegex(ValueError, "Invalid MLU long paged tail suffix geometry"):
+            paged.decode_suffix(prefix_length, 33, 1, full_query=True)
+
+        with self.assertRaisesRegex(RuntimeError, "did not visit every attention layer"):
+            with paged.capture_reference(prefix_length):
+                pass
+
+        generator = torch.Generator().manual_seed(405)
+
+        def tokens(count: int, heads: int) -> torch.Tensor:
+            return torch.randn(count, heads, _HEAD_SIZE, generator=generator).to(
+                device=device, dtype=torch.bfloat16
+            )
+
+        seeds = {
+            name: (
+                tokens(prefix_length, _QUERY_HEADS),
+                tokens(prefix_length, _KV_HEADS),
+                tokens(prefix_length, _KV_HEADS),
+            )
+            for name in names
+        }
+        with paged.capture_reference(prefix_length):
+            for name, layer in layers.items():
+                q, k, v = seeds[name]
+                impl.forward(layer, q, k, v, cache, None, torch.empty_like(q))
+
+        for tail_length, rows in ((33, 3), (34, 2)):
+            active_tokens = tail_length * rows
+            query_length = retained_queries + tail_length
+            kv_length = prefix_length + tail_length
+            offsets = torch.arange(rows + 1, device=device, dtype=torch.int32)
+            inputs = {
+                name: (
+                    tokens(active_tokens + 1, _QUERY_HEADS),
+                    tokens(active_tokens + 1, _KV_HEADS),
+                    tokens(active_tokens + 1, _KV_HEADS),
+                )
+                for name in names
+            }
+            outputs = {}
+            with (
+                paged.decode_suffix(prefix_length, tail_length, rows, full_query=True),
+                patch.object(_mlu_ops, "flash_attention", wraps=_mlu_ops.flash_attention) as flash,
+            ):
+                for name, layer in layers.items():
+                    q, k, v = inputs[name]
+                    output = torch.full_like(q, float("nan"))
+                    impl.forward(layer, q, k, v, cache, None, output)
+                    torch.testing.assert_close(
+                        output[active_tokens:], torch.zeros_like(output[active_tokens:])
+                    )
+                    outputs[name] = output[:active_tokens]
+
+            self.assertEqual(flash.call_count, len(layers))
+            first, second = (call.kwargs for call in flash.call_args_list)
+            self.assertEqual(first["k"].data_ptr(), second["k"].data_ptr())
+            self.assertEqual(first["v"].data_ptr(), second["v"].data_ptr())
+            for args in (first, second):
+                self.assertEqual(args["max_seq_len_q"], query_length)
+                self.assertEqual(args["max_seq_len_kv"], kv_length)
+                self.assertEqual(args["block_tables"].shape, (rows, 65))
+                prefix_pages = args["block_tables"][:, :-3]
+                torch.testing.assert_close(
+                    prefix_pages, prefix_pages[0].expand_as(prefix_pages), atol=0, rtol=0
+                )
+            torch.testing.assert_close(
+                first["block_tables"][:, -3:], second["block_tables"][:, -3:], atol=0, rtol=0
+            )
+            self.assertFalse(
+                torch.equal(first["block_tables"][:, :-3], second["block_tables"][:, :-3])
+            )
+
+            for name in names:
+                q, k, v = inputs[name]
+                seed_q, seed_k, seed_v = seeds[name]
+
+                def pack(prefix: torch.Tensor, tail: torch.Tensor) -> torch.Tensor:
+                    return torch.cat(
+                        (
+                            prefix.unsqueeze(0).expand(rows, -1, -1, -1),
+                            tail[:active_tokens].unflatten(0, (rows, tail_length)),
+                        ),
+                        dim=1,
+                    ).flatten(0, 1)
+
+                dense_q = pack(seed_q[-retained_queries:], q)
+                expected = torch.empty_like(dense_q)
+                _mlu_ops.flash_attention(
+                    q=dense_q,
+                    k=pack(seed_k, k),
+                    v=pack(seed_v, v),
+                    out=expected,
+                    cu_seq_lens_q=offsets * query_length,
+                    cu_seq_lens_kv=offsets * kv_length,
+                    alibi_slope=None,
+                    attn_bias=None,
+                    max_seq_len_q=query_length,
+                    max_seq_len_kv=kv_length,
+                    softmax_scale=_SCALE,
+                    is_causal=True,
+                    compute_dtype=torch.float32,
+                    return_lse=False,
+                    block_tables=None,
+                )
+                tail = expected.unflatten(0, (rows, query_length))[:, -tail_length:]
+                torch.testing.assert_close(outputs[name], tail.flatten(0, 1), atol=0, rtol=0)
+        torch.testing.assert_close(cache, torch.full_like(cache, 19), atol=0, rtol=0)
+        paged.reset()
+        with self.assertRaisesRegex(ValueError, "Invalid MLU long paged tail suffix geometry"):
+            paged.decode_suffix(prefix_length, 34, width, full_query=True)
+
+    @torch.inference_mode()
     def test_packed_suffix_matches_native_attention_and_reuses_one_layer_tile(self) -> None:
         from vllm_mlu import _mlu_ops, mlu_config
 

@@ -59,6 +59,7 @@ from .native_decode import (
     MLUBatchedNativeBeamDecode,
     MLUNativeBeamDecode,
     MLUWidePagedBeamDecode,
+    supports_long_shared_tail,
     uses_native_decode,
 )
 from .prefill_graph import MLUBeamPrefillGraph
@@ -160,7 +161,8 @@ class MLUGRModelRunner(MLUModelRunner):
         }
         if len(self.kv_cache_config.kv_cache_groups) != 1:
             raise RuntimeError("MLU Beam requires one uniform native KV cache group")
-        block_size = self.kv_cache_config.kv_cache_groups[0].kv_cache_spec.block_size
+        spec = self.kv_cache_config.kv_cache_groups[0].kv_cache_spec
+        block_size = spec.block_size
         if tuple(self.kernel_block_sizes) != (block_size,):
             raise RuntimeError("MLU Beam requires one native kernel block per scheduler block")
         max_batch = max(gr.deployment.beam_batch_sizes)
@@ -191,6 +193,13 @@ class MLUGRModelRunner(MLUModelRunner):
             )
         else:
             self._gr_attention_execution = MLUBeamKVPool(layers, width=gr.beam_max_width)
+        if (
+            gr.beam_max_width == 128
+            and spec.dtype == torch.bfloat16
+            and isinstance(self._gr_attention_execution, MLUNativeBeamDecode)
+            and supports_long_shared_tail(gr, self.vllm_config, block_size, self.device)
+        ):
+            self._gr_attention_execution.long_shared_tail_enabled = True
         if gr.beam_graph_enabled:
             self._gr_decode_graph = MLUBeamDecodeGraph(self.device, self._decode_hidden)
         if gr.deployment.prefill_graph_enabled:

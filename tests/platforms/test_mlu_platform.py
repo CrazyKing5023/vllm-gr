@@ -3,10 +3,11 @@
 
 """Host contracts on the pinned vendor Python environment."""
 
+from contextlib import nullcontext
 from importlib.util import find_spec
 from types import SimpleNamespace
 from unittest import TestCase, main, skipUnless
-from unittest.mock import patch, sentinel
+from unittest.mock import Mock, patch, sentinel
 
 import pytest
 
@@ -605,6 +606,108 @@ class ModelRunnerTest(TestCase):
                 )
                 native.assert_called_once_with(replay, sentinel.runner, prompt, prefixes, 32)
                 native.reset_mock()
+
+    def test_long_shared_tail_qualifies_the_eager_bfloat16_onerec_geometry(self) -> None:
+        import torch
+
+        from vllm_gr.v1.worker.mlu.native_decode import supports_long_shared_tail
+
+        hf = SimpleNamespace(
+            model_type="qwen3",
+            hidden_size=2048,
+            num_hidden_layers=28,
+            num_attention_heads=16,
+            num_key_value_heads=8,
+            head_dim=128,
+        )
+        model = SimpleNamespace(
+            max_model_len=1040, hf_config=hf, dtype=torch.bfloat16, quantization=None
+        )
+        cache = SimpleNamespace(cache_dtype="bfloat16")
+        config = SimpleNamespace(
+            model_config=model,
+            cache_config=cache,
+            lora_config=None,
+            parallel_config=SimpleNamespace(tensor_parallel_size=1, pipeline_parallel_size=1),
+        )
+        gr = SimpleNamespace(
+            beam_max_width=128,
+            beam_graph_enabled=False,
+            deployment=SimpleNamespace(mlu_paged_decode=True, mlu_streaming_head=False),
+        )
+        with patch.object(torch.mlu, "get_device_name", return_value="MLU580-X6") as device_name:
+            self.assertTrue(supports_long_shared_tail(gr, config, 16, sentinel.device))
+            self.assertFalse(supports_long_shared_tail(gr, config, 64, sentinel.device))
+            for obj, field, value in (
+                (cache, "cache_dtype", "fp8_e4m3"),
+                (gr, "beam_graph_enabled", True),
+                (gr, "beam_max_width", 32),
+                (gr.deployment, "mlu_streaming_head", True),
+                (model, "max_model_len", 1024),
+                (hf, "hidden_size", 1024),
+            ):
+                with self.subTest(field=field), patch.object(obj, field, value):
+                    self.assertFalse(supports_long_shared_tail(gr, config, 16, sentinel.device))
+            device_name.return_value = "MLU370-X8"
+            self.assertFalse(supports_long_shared_tail(gr, config, 16, sentinel.device))
+
+    def test_long_shared_tail_uses_only_live_rows_for_full_width(self) -> None:
+        import torch
+
+        from vllm_gr.v1.worker.mlu import native_decode
+
+        prompt = torch.ones(1024, dtype=torch.int32)
+        for count, depth, budget, beams_per_wave, expected_heads in (
+            (128, 1, 8192, 64, [64] * 2),
+            (128, 2, 8192, 64, [64] * 2),
+            (128, 2, 1100, 32, [16] * 8),
+            (128, 2, 1040, 16, [16] * 8),
+            (13, 2, 8192, 16, [13]),
+        ):
+            with self.subTest(count=count, depth=depth, budget=budget):
+                scorer = object.__new__(native_decode.MLUNativeBeamDecode)
+                pool = Mock()
+                pool.capture_reference.side_effect = lambda *_: nullcontext()
+                pool.decode_suffix.side_effect = lambda *_, **__: nullcontext()
+                scorer._long_tail = pool
+                length = 1024 + depth
+                scorer._cold_prefill = Mock(return_value=nullcontext(torch.arange(length)))
+                model = Mock(side_effect=lambda *, input_ids, positions: input_ids[:, None])
+                model.compute_logits.side_effect = lambda hidden: hidden.float()
+                runner = SimpleNamespace(
+                    model=model,
+                    dtype=torch.float32,
+                    device=torch.device("cpu"),
+                    vocab_size=1,
+                    vllm_config=SimpleNamespace(
+                        scheduler_config=SimpleNamespace(max_num_batched_tokens=budget)
+                    ),
+                )
+                prefixes = torch.full((count, depth), 7, dtype=torch.int32)
+                with (
+                    patch.object(native_decode, "set_forward_context", return_value=nullcontext()),
+                    patch.object(
+                        native_decode, "set_sp_forward_context", return_value=nullcontext()
+                    ),
+                ):
+                    result = scorer._score_long_shared_tail(runner, prompt, prefixes, 128)
+                self.assertEqual(model.call_args_list[0].kwargs["input_ids"].numel(), length)
+                waves = model.call_args_list[1:]
+                self.assertEqual(len(waves), (count + beams_per_wave - 1) // beams_per_wave)
+                for call in waves:
+                    positions = call.kwargs["positions"]
+                    if beams_per_wave >= 32:
+                        self.assertTrue(
+                            torch.equal(positions, torch.arange(992, length).repeat(beams_per_wave))
+                        )
+                    else:
+                        self.assertEqual(positions.numel(), length)
+                        self.assertFalse(positions[min(count, 16) * (32 + depth) :].any())
+                heads = [call.args[0].size(0) for call in model.compute_logits.call_args_list]
+                self.assertEqual(heads, expected_heads)
+                torch.testing.assert_close(result[:count], torch.full((count, 1), 7.0))
+                self.assertFalse(result[count:].any())
+                pool.reset.assert_called_once_with()
 
     def test_ordinary_execute_preserves_native_args_and_unready_frames_fail_closed(self) -> None:
         from vllm_gr.v1.beam.dispatch import GR_RETIRE_OUTPUT_ATTR, GR_STAGE_OUTPUT_ATTR

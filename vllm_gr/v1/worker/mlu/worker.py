@@ -66,13 +66,17 @@ class MLUGRWorker(MLUWorker):
             MLUBatchedNativeBeamDecode,
             MLUNativeBeamDecode,
             MLUWidePagedBeamDecode,
+            supports_long_shared_tail,
             uses_native_decode,
         )
 
         max_batch = max(gr.deployment.beam_batch_sizes)
+        if max_batch == 1 and not uses_native_decode(width) and not gr.deployment.mlu_paged_decode:
+            return available
+        specs = self.get_kv_cache_spec()
         if max_batch > 1:
             workspace = MLUBatchedNativeBeamDecode.estimate_batched_device_bytes(
-                self.get_kv_cache_spec(),
+                specs,
                 width,
                 max_batch,
                 self.model_config.max_model_len,
@@ -80,23 +84,27 @@ class MLUGRWorker(MLUWorker):
             )
         elif uses_native_decode(width) and gr.deployment.mlu_paged_decode:
             workspace = MLUWidePagedBeamDecode.estimate_wide_device_bytes(
-                self.get_kv_cache_spec(),
+                specs,
                 width,
                 self.model_config.max_model_len,
                 self.model_config.get_num_attention_heads(self.parallel_config),
             )
         elif uses_native_decode(width):
             workspace = MLUNativeBeamDecode.estimate_device_bytes(
-                self.get_kv_cache_spec(), self.model_config.max_model_len
+                specs, self.model_config.max_model_len
             )
-        elif gr.deployment.mlu_paged_decode:
+        else:
             from vllm_gr.v1.attention.backends.beam_attn_mlu import MLUPagedBeamKVPool
 
             workspace = MLUPagedBeamKVPool.estimate_device_bytes(
-                self.get_kv_cache_spec(), width, self.model_config.max_model_len
+                specs, width, self.model_config.max_model_len
             )
-        else:
-            return available
+        if width == 128 and specs:
+            spec = next(iter(specs.values()))
+            if str(spec.dtype) == "torch.bfloat16" and supports_long_shared_tail(
+                gr, self.vllm_config, spec.block_size, self.device
+            ):
+                workspace += MLUNativeBeamDecode.estimate_long_tail_device_bytes(specs)
         available -= workspace
         if available <= 0:
             raise ValueError(

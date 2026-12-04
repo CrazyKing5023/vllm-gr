@@ -21,6 +21,7 @@ from vllm_mlu.v1.attention.backends.tmo_flash_attn import (
 from vllm_gr.config.models import CONSTRAINT_TABLE_MAX_DECODE_STEPS
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from contextlib import AbstractContextManager
 
     from vllm.model_executor.layers.attention import Attention
@@ -28,6 +29,8 @@ if TYPE_CHECKING:
 
 # Prefill scores the first token before a private suffix is present.
 _MAX_SUFFIX_LENGTH = CONSTRAINT_TABLE_MAX_DECODE_STEPS - 1
+_PRIVATE_TAIL_PROMPT_LENGTH = 32
+_MAX_PRIVATE_TAIL_LENGTH = _PRIVATE_TAIL_PROMPT_LENGTH + _MAX_SUFFIX_LENGTH
 _PRIVATE_PAGES_PER_BEAM = 2
 
 
@@ -97,6 +100,25 @@ class _PackedSuffixContext:
 
 
 @dataclass(frozen=True)
+class _LongPagedTailContext:
+    layer_indices: Mapping[str, int]
+    pages: torch.Tensor
+    block_tables: torch.Tensor
+    private_slots: torch.Tensor
+    query_offsets: torch.Tensor
+    kv_offsets: torch.Tensor
+    prompt_length: int
+    suffix_length: int
+    requests: int
+    query_tile: torch.Tensor
+    prefix_queries: Mapping[str, torch.Tensor]
+
+    @property
+    def kv_length(self) -> int:
+        return self.prompt_length + self.suffix_length
+
+
+@dataclass(frozen=True)
 class _RaggedPackedSuffixContext:
     prefixes: Mapping[str, torch.Tensor]
     staging: torch.Tensor
@@ -121,9 +143,13 @@ _DecodeFrame = (
     | _PagedDecodeContext
     | _PagedSuffixContext
     | _PackedSuffixContext
+    | _LongPagedTailContext
     | _RaggedPackedSuffixContext
 )
 _ACTIVE_DECODE: ContextVar[_DecodeFrame | None] = ContextVar("mlu_gr_decode", default=None)
+_CAPTURE_REFERENCE_PREFIX: ContextVar[
+    Callable[[str, torch.Tensor, torch.Tensor | None, torch.Tensor | None], None] | None
+] = ContextVar("mlu_gr_reference_prefix", default=None)
 
 
 @contextmanager
@@ -135,6 +161,50 @@ def _activate_decode(context: _DecodeFrame) -> Iterator[None]:
         yield
     finally:
         _ACTIVE_DECODE.reset(token)
+
+
+@contextmanager
+def _capture_reference_prefix(
+    layers: Mapping[str, object],
+    prompt_length: int,
+    write: Callable[[str, torch.Tensor, torch.Tensor], None],
+    *,
+    prefix_queries: Mapping[str, torch.Tensor] | None = None,
+) -> Iterator[None]:
+    if _CAPTURE_REFERENCE_PREFIX.get() is not None or _ACTIVE_DECODE.get() is not None:
+        raise RuntimeError("MLU Beam reference capture requires a dedicated cold forward")
+    remaining = set(layers)
+
+    def capture(
+        name: str, query: torch.Tensor, key: torch.Tensor | None, value: torch.Tensor | None
+    ) -> None:
+        if (
+            name not in remaining
+            or key is None
+            or value is None
+            or key.ndim != 3
+            or value.shape != key.shape
+            or key.shape[0] < prompt_length
+            or key.dtype != torch.bfloat16
+            or value.dtype != torch.bfloat16
+        ):
+            raise RuntimeError("MLU Beam reference capture requires raw BF16 KV on each layer")
+        if prefix_queries is not None:
+            target = prefix_queries[name][:prompt_length]
+            source = query[prompt_length - target.shape[0] : prompt_length]
+            if source.shape != target.shape or source.dtype != target.dtype:
+                raise RuntimeError("MLU Beam reference capture requires raw BF16 queries")
+            target.copy_(source)
+        write(name, key[:prompt_length], value[:prompt_length])
+        remaining.remove(name)
+
+    token = _CAPTURE_REFERENCE_PREFIX.set(capture)
+    try:
+        yield
+        if remaining:
+            raise RuntimeError("MLU Beam reference seed did not visit every attention layer")
+    finally:
+        _CAPTURE_REFERENCE_PREFIX.reset(token)
 
 
 def _native_prefix_caches(
@@ -628,6 +698,197 @@ class MLUPackedBeamKVPool:
         self._prompt_length = None
 
 
+class MLULongPagedTailKVPool:
+    """Reuse per-layer BF16 prefix pages and one wave's private tail pages."""
+
+    @staticmethod
+    def _geometry(
+        max_prompt_length: int,
+        tile_tokens: int,
+        block_size: int,
+        full_query_heads: int,
+        retained_prefix_queries: int,
+    ) -> tuple[int, int, int]:
+        if (
+            block_size != 16
+            or max_prompt_length < block_size
+            or max_prompt_length % block_size
+            or not 1 <= retained_prefix_queries <= max_prompt_length
+            or full_query_heads <= 0
+            or tile_tokens < max_prompt_length + _MAX_PRIVATE_TAIL_LENGTH
+        ):
+            raise ValueError("Invalid MLU long paged tail workspace geometry")
+        return (
+            max_prompt_length // block_size,
+            (_MAX_PRIVATE_TAIL_LENGTH + block_size - 1) // block_size,
+            tile_tokens // (max_prompt_length + _MAX_PRIVATE_TAIL_LENGTH),
+        )
+
+    @staticmethod
+    def estimate_device_bytes(
+        specs: Mapping[str, KVCacheSpec],
+        max_prompt_length: int,
+        tile_tokens: int,
+        full_query_heads: int = 0,
+        *,
+        retained_prefix_queries: int = 0,
+    ) -> int:
+        spec = next(iter(specs.values()))
+        prefix_pages, tail_pages, wave_rows = MLULongPagedTailKVPool._geometry(
+            max_prompt_length,
+            tile_tokens,
+            spec.block_size,
+            full_query_heads,
+            retained_prefix_queries,
+        )
+        layers = len(specs)
+        page_bytes = prefix_pages * sum(s.page_size_bytes for s in specs.values())
+        page_bytes += tail_pages * wave_rows * spec.page_size_bytes
+        query_tokens = layers * retained_prefix_queries + 2 * wave_rows * (
+            retained_prefix_queries + _MAX_PRIVATE_TAIL_LENGTH
+        )
+        query_bytes = query_tokens * full_query_heads * spec.head_size * torch.bfloat16.itemsize
+        metadata_items = (
+            layers * max_prompt_length
+            + layers * wave_rows * (prefix_pages + tail_pages)
+            + 2 * _MAX_SUFFIX_LENGTH * (wave_rows + 1)
+            + sum(
+                wave_rows * (_PRIVATE_TAIL_PROMPT_LENGTH + depth)
+                for depth in range(1, _MAX_SUFFIX_LENGTH + 1)
+            )
+        )
+        return page_bytes + query_bytes + metadata_items * torch.int32.itemsize
+
+    def __init__(
+        self,
+        layers: Mapping[str, Attention],
+        *,
+        max_prompt_length: int,
+        tile_tokens: int,
+        full_query_heads: int = 0,
+        retained_prefix_queries: int = 0,
+    ) -> None:
+        caches = _native_prefix_caches(layers, 1)
+        first_key = next(iter(caches.values()))[0]
+        device = first_key.device
+        _, kv_heads, block_size, head_size = first_key.shape
+        prefix_pages, tail_pages, wave_rows = self._geometry(
+            max_prompt_length, tile_tokens, block_size, full_query_heads, retained_prefix_queries
+        )
+        shared_pages = len(layers) * prefix_pages
+        self._max_prompt_length = max_prompt_length
+        self._wave_rows = wave_rows
+        self._retained_prefix_queries = retained_prefix_queries
+        self._has_prefix = False
+        self._layer_indices = {name: index for index, name in enumerate(layers)}
+        self._pages = first_key.new_empty(
+            (2, shared_pages + wave_rows * tail_pages, kv_heads, block_size, head_size)
+        )
+        self._q_prefixes = first_key.new_empty(
+            (len(layers), retained_prefix_queries, full_query_heads, head_size)
+        )
+        self._prefix_queries = dict(zip(layers, self._q_prefixes.unbind(0), strict=True))
+        self._query_tile = first_key.new_empty(
+            (
+                2,
+                wave_rows * (retained_prefix_queries + _MAX_PRIVATE_TAIL_LENGTH),
+                full_query_heads,
+                head_size,
+            )
+        )
+        self._prefix_slots = torch.arange(
+            shared_pages * block_size, dtype=torch.int32, device=device
+        ).view(len(layers), max_prompt_length)
+        prefix_ids = torch.arange(shared_pages, dtype=torch.int32, device=device).view(
+            len(layers), 1, prefix_pages
+        )
+        tail_ids = torch.arange(
+            shared_pages, shared_pages + wave_rows * tail_pages, dtype=torch.int32, device=device
+        ).view(1, wave_rows, tail_pages)
+        self._block_tables = torch.cat(
+            (prefix_ids.expand(-1, wave_rows, -1), tail_ids.expand(len(layers), -1, -1)),
+            dim=-1,
+        )
+        self._tail_geometry = {}
+        beam_offsets = torch.arange(wave_rows + 1, dtype=torch.int32, device=device)
+        for depth in range(1, _MAX_SUFFIX_LENGTH + 1):
+            tail_length = _PRIVATE_TAIL_PROMPT_LENGTH + depth
+            tail_tokens = torch.arange(tail_length, dtype=torch.int32, device=device)
+            slots = tail_ids[0, :, :1] * block_size + tail_tokens
+            self._tail_geometry[tail_length] = (
+                beam_offsets * (retained_prefix_queries + tail_length),
+                beam_offsets * (max_prompt_length + tail_length),
+                slots.flatten(),
+            )
+
+    @property
+    def device_bytes(self) -> int:
+        metadata_bytes = sum(
+            tensor.nbytes for geometry in self._tail_geometry.values() for tensor in geometry
+        )
+        return metadata_bytes + sum(
+            tensor.nbytes
+            for tensor in (
+                self._pages,
+                self._q_prefixes,
+                self._query_tile,
+                self._prefix_slots,
+                self._block_tables,
+            )
+        )
+
+    @contextmanager
+    def capture_reference(self, prompt_length: int) -> Iterator[None]:
+        """Write the stable prefix directly to each layer's shared pages."""
+        if self._has_prefix or prompt_length != self._max_prompt_length:
+            raise ValueError("Invalid MLU long paged tail reference prompt")
+
+        def store(name: str, key: torch.Tensor, value: torch.Tensor) -> None:
+            key_cache, value_cache = self._pages.unbind(0)
+            slots = self._prefix_slots[self._layer_indices[name]]
+            _mlu_ops.reshape_paged_cache(
+                key.contiguous(), value.contiguous(), key_cache, value_cache, slots
+            )
+
+        with _capture_reference_prefix(
+            self._prefix_queries, prompt_length, store, prefix_queries=self._prefix_queries
+        ):
+            yield
+        self._has_prefix = True
+
+    def decode_suffix(
+        self, prompt_length: int, suffix_length: int, requests: int, *, full_query: bool = True
+    ) -> AbstractContextManager[None]:
+        if (
+            not self._has_prefix
+            or prompt_length != self._max_prompt_length
+            or suffix_length not in self._tail_geometry
+            or not 1 <= requests <= self._wave_rows
+            or not full_query
+        ):
+            raise ValueError("Invalid MLU long paged tail suffix geometry")
+        query_offsets, kv_offsets, slots = self._tail_geometry[suffix_length]
+        query_length = self._retained_prefix_queries + suffix_length
+        return _activate_decode(
+            _LongPagedTailContext(
+                self._layer_indices,
+                self._pages,
+                self._block_tables,
+                slots[: requests * suffix_length],
+                query_offsets[: requests + 1],
+                kv_offsets[: requests + 1],
+                prompt_length,
+                suffix_length,
+                requests,
+                self._query_tile[:, : requests * query_length],
+                self._prefix_queries,
+            )
+        )
+
+    def reset(self) -> None:
+        self._has_prefix = False
+
+
 class MLURaggedPackedBeamKVPool:
     """Keep cold native prompt KV and reuse one packed suffix tile across layers."""
 
@@ -896,6 +1157,9 @@ class MLUBeamAttentionImpl(TMOFlashAttentionImpl):
     ):
         decode = _ACTIVE_DECODE.get()
         if decode is None:
+            capture = _CAPTURE_REFERENCE_PREFIX.get()
+            if capture is not None:
+                capture(layer.layer_name, query, key, value)
             return super().forward(
                 layer,
                 query,
@@ -909,7 +1173,13 @@ class MLUBeamAttentionImpl(TMOFlashAttentionImpl):
                 kwargs=kwargs if kwargs is not None else {},
             )
         if isinstance(
-            decode, (_PagedSuffixContext, _PackedSuffixContext, _RaggedPackedSuffixContext)
+            decode,
+            (
+                _PagedSuffixContext,
+                _PackedSuffixContext,
+                _LongPagedTailContext,
+                _RaggedPackedSuffixContext,
+            ),
         ):
             if output_scale is not None or output_block_scale is not None:
                 raise ValueError("MLU Beam suffix attention requires unquantized output")
@@ -990,7 +1260,10 @@ class MLUBeamAttentionImpl(TMOFlashAttentionImpl):
 
     def _forward_suffix(
         self,
-        decode: _PagedSuffixContext | _PackedSuffixContext | _RaggedPackedSuffixContext,
+        decode: _PagedSuffixContext
+        | _PackedSuffixContext
+        | _LongPagedTailContext
+        | _RaggedPackedSuffixContext,
         layer: Attention,
         query: torch.Tensor,
         key: torch.Tensor | None,
@@ -1022,6 +1295,19 @@ class MLUBeamAttentionImpl(TMOFlashAttentionImpl):
                 value_slot.copy_(value[offset:tokens:depth])
             key_cache, value_cache = paged.key_cache, paged.value_cache
             block_tables = decode.block_tables
+        elif isinstance(decode, _LongPagedTailContext):
+            key_cache, value_cache = decode.pages.unbind(0)
+            # Only the mutable suffix goes to the wave's reusable private pages.
+            _mlu_ops.reshape_paged_cache(
+                key[:tokens].contiguous(),
+                value[:tokens].contiguous(),
+                key_cache,
+                value_cache,
+                decode.private_slots,
+            )
+            block_tables = decode.block_tables[decode.layer_indices[layer.layer_name]][
+                : decode.requests
+            ]
         elif isinstance(decode, _RaggedPackedSuffixContext):
             prefixes = decode.prefixes[layer.layer_name]
             start = 0
@@ -1055,16 +1341,26 @@ class MLUBeamAttentionImpl(TMOFlashAttentionImpl):
         attn_out = output[:tokens]
         query_length = depth
         if (
-            isinstance(decode, (_PackedSuffixContext, _RaggedPackedSuffixContext))
+            isinstance(
+                decode, (_PackedSuffixContext, _LongPagedTailContext, _RaggedPackedSuffixContext)
+            )
             and decode.query_tile is not None
         ):
-            # Keep the native Prefill query length and causal alignment. Only
-            # the real suffix rows participate in the rest of the model.
+            # Preserve the Prefill causal alignment. Only suffix outputs
+            # participate in the remainder of the model forward.
             q, attn_out = decode.query_tile.unbind(0)
-            query_length = decode.kv_length
-            q.unflatten(0, (decode.requests, query_length))[:, -depth:].copy_(
-                query[:tokens].unflatten(0, (decode.requests, depth))
-            )
+            if isinstance(decode, _LongPagedTailContext):
+                query_length = q.shape[0] // decode.requests
+                query_rows = q.unflatten(0, (decode.requests, query_length))
+                prefix_rows = query_length - depth
+                # Supply the real preceding queries for bottom-right causal alignment.
+                query_rows[:, :prefix_rows].copy_(
+                    decode.prefix_queries[layer.layer_name][:prefix_rows]
+                )
+            else:
+                query_length = decode.kv_length
+                query_rows = q.unflatten(0, (decode.requests, query_length))
+            query_rows[:, -depth:].copy_(query[:tokens].unflatten(0, (decode.requests, depth)))
         _mlu_ops.flash_attention(
             q=q,
             k=key_cache,

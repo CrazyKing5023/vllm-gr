@@ -19,6 +19,7 @@ from vllm_mlu.v1.attention.backends.utils import MLUInferMode
 from vllm_mlu.v1.worker.gpu.attn_utils import build_attn_metadata
 
 from vllm_gr.v1.attention.backends.beam_attn_mlu import (
+    MLULongPagedTailKVPool,
     MLUPackedBeamKVPool,
     MLUPagedBeamKVPool,
     MLURaggedPackedBeamKVPool,
@@ -27,8 +28,11 @@ from vllm_gr.v1.attention.backends.beam_attn_mlu import (
 if TYPE_CHECKING:
     from typing import Any
 
+    from vllm.config import VllmConfig
     from vllm.model_executor.layers.attention.attention import Attention
     from vllm.v1.kv_cache_interface import KVCacheSpec
+
+    from vllm_gr.config import GRConfig
 
     from .model_runner import MLUGRModelRunner
     from .streaming_head import CompactBeamScores, MLUConstrainedProjection
@@ -45,6 +49,19 @@ _MAX_RAGGED_SCORE_TOKENS = 64
 # Up to four prompts, each with both suffix depths, can need exact replay
 # in a single batch. Packed waves do not consume entries in this cache.
 _MAX_NATIVE_GRAPH_LENGTHS = 8
+_LONG_TAIL_PROMPT_LENGTH = 1024
+# At this native geometry, BF16 prefix Q/K/V before the last 32 prompt
+# positions are independent of the continuation. Recompute the final tile.
+_LONG_TAIL_SHARED_LENGTH = _LONG_TAIL_PROMPT_LENGTH - 32
+_LONG_TAIL_QUERY_HEADS = 16
+# Keeping 160 real prefix queries before the private tile reproduces the
+# native FlashAttention outputs on the qualified prompt and suffix shapes.
+_LONG_TAIL_RETAINED_QUERY_ROWS = 160
+_LONG_TAIL_MAX_LENGTH = _LONG_TAIL_PROMPT_LENGTH + 2
+_LONG_TAIL_WAVE_ROWS = 16
+_LONG_TAIL_COMPACT_WAVE_ROWS = 32
+_LONG_TAIL_PAGED_WAVE_ROWS = 64
+_LONG_TAIL_TILE_TOKENS = _LONG_TAIL_MAX_LENGTH * _LONG_TAIL_PAGED_WAVE_ROWS
 
 
 @dataclass(slots=True)
@@ -59,6 +76,42 @@ class _ColdPrefillBuffers:
 def uses_native_decode(width: int) -> bool:
     """The wide eager profiles use single-request BF16 geometry."""
     return width in (32, 128)
+
+
+def supports_long_shared_tail(
+    gr: GRConfig,
+    config: VllmConfig,
+    block_size: int,
+    device: torch.device,
+) -> bool:
+    """Admit the qualified MLU580 OneRec BF16 long-Decode geometry."""
+    if gr.beam_max_width != 128 or block_size != 16:
+        return False
+    model = config.model_config
+    if model.max_model_len < _LONG_TAIL_MAX_LENGTH:
+        return False
+    hf = model.hf_config
+    parallel = config.parallel_config
+    return (
+        gr.deployment.mlu_paged_decode
+        and not gr.deployment.mlu_streaming_head
+        and not gr.beam_graph_enabled
+        and config.cache_config.cache_dtype in ("auto", "bfloat16")
+        and config.lora_config is None
+        and model.dtype == torch.bfloat16
+        and model.quantization is None
+        and parallel.tensor_parallel_size == parallel.pipeline_parallel_size == 1
+        and hf.model_type == "qwen3"
+        and (
+            hf.hidden_size,
+            hf.num_hidden_layers,
+            hf.num_attention_heads,
+            hf.num_key_value_heads,
+            getattr(hf, "head_dim", None),
+        )
+        == (2048, 28, _LONG_TAIL_QUERY_HEADS, 8, 128)
+        and torch.mlu.get_device_name(device).startswith("MLU580")
+    )
 
 
 def _packed_score_limit(num_heads: int, num_kv_heads: int, head_size: int) -> int:
@@ -114,6 +167,16 @@ class MLUNativeBeamDecode:
             for spec in specs.values()
         )
 
+    @staticmethod
+    def estimate_long_tail_device_bytes(specs: Mapping[str, KVCacheSpec]) -> int:
+        return MLULongPagedTailKVPool.estimate_device_bytes(
+            specs,
+            _LONG_TAIL_SHARED_LENGTH,
+            _LONG_TAIL_TILE_TOKENS,
+            full_query_heads=_LONG_TAIL_QUERY_HEADS,
+            retained_prefix_queries=_LONG_TAIL_RETAINED_QUERY_ROWS,
+        )
+
     def __init__(self, layers: Mapping[str, Attention], block_size: int, max_length: int) -> None:
         self._layers = layers
         self._block_size = block_size
@@ -124,10 +187,13 @@ class MLUNativeBeamDecode:
             for name, layer in layers.items()
         }
         self._cold_graph_buffers: OrderedDict[int, _ColdPrefillBuffers] = OrderedDict()
+        self.long_shared_tail_enabled = False
+        self._long_tail: MLULongPagedTailKVPool | None = None
 
     @property
     def device_bytes(self) -> int:
-        return sum(cache.nbytes for cache in self._scratch.values())
+        tail_bytes = self._long_tail.device_bytes if self._long_tail is not None else 0
+        return sum(cache.nbytes for cache in self._scratch.values()) + tail_bytes
 
     def _prefix_caches(self) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
         """Expose the native layout after a cold reference forward."""
@@ -153,6 +219,15 @@ class MLUNativeBeamDecode:
         ):
             raise ValueError("Invalid MLU native Beam replay geometry")
 
+        if (
+            width == 128
+            and self.long_shared_tail_enabled
+            and prompt_length == _LONG_TAIL_PROMPT_LENGTH
+            and depth
+            and prefixes.shape[0] > 1
+        ):
+            return self._score_long_shared_tail(runner, prompt, prefixes, width)
+
         output = torch.zeros((width, runner.vocab_size), dtype=runner.dtype, device=runner.device)
         graph = runner._gr_decode_graph if depth and prefixes.shape[0] > 1 else None
         with self._cold_prefill(runner, length, cache_for_graph=graph is not None) as positions:
@@ -171,6 +246,89 @@ class MLUNativeBeamDecode:
                 else:
                     hidden = graph.run_native_scoring(runner.model, token_ids, positions)
                 output[index : index + 1].copy_(runner.model.compute_logits(hidden[-1:]))
+        return output
+
+    def _score_long_shared_tail(
+        self,
+        runner: MLUGRModelRunner,
+        prompt: torch.Tensor,
+        prefixes: torch.Tensor,
+        width: int,
+    ) -> torch.Tensor:
+        """Reuse the stable prefix and score each wave's private BF16 tail."""
+        pool = self._long_tail
+        if pool is None:
+            pool = self._long_tail = MLULongPagedTailKVPool(
+                self._layers,
+                max_prompt_length=_LONG_TAIL_SHARED_LENGTH,
+                tile_tokens=_LONG_TAIL_TILE_TOKENS,
+                full_query_heads=_LONG_TAIL_QUERY_HEADS,
+                retained_prefix_queries=_LONG_TAIL_RETAINED_QUERY_ROWS,
+            )
+        count, depth = prefixes.shape
+        length = prompt.numel() + depth
+        tail_length = length - _LONG_TAIL_SHARED_LENGTH
+        # Complete 32- and 64-Beam waves have enough real rows to use the
+        # same BF16 down-projection arithmetic as the native long sequence.
+        wave_rows = _LONG_TAIL_WAVE_ROWS
+        budget = runner.vllm_config.scheduler_config.max_num_batched_tokens
+        if count == width:
+            if _LONG_TAIL_PAGED_WAVE_ROWS * tail_length <= budget:
+                wave_rows = _LONG_TAIL_PAGED_WAVE_ROWS
+            elif _LONG_TAIL_COMPACT_WAVE_ROWS * tail_length <= budget:
+                wave_rows = _LONG_TAIL_COMPACT_WAVE_ROWS
+        compact = wave_rows != _LONG_TAIL_WAVE_ROWS
+        model_rows = wave_rows * tail_length if compact else length
+        head_rows = wave_rows if wave_rows == _LONG_TAIL_PAGED_WAVE_ROWS else _LONG_TAIL_WAVE_ROWS
+        output = torch.zeros((width, runner.vocab_size), dtype=runner.dtype, device=runner.device)
+        seed = torch.cat((prompt, prefixes[0])).to(torch.int32)
+        tail_positions = torch.arange(
+            _LONG_TAIL_SHARED_LENGTH, length, dtype=torch.int32, device=runner.device
+        )
+        token_ids = torch.empty(model_rows, dtype=torch.int32, device=runner.device)
+        positions = torch.empty_like(token_ids)
+        try:
+            with (
+                self._cold_prefill(runner, length) as seed_positions,
+                pool.capture_reference(_LONG_TAIL_SHARED_LENGTH),
+            ):
+                runner.model(input_ids=seed, positions=seed_positions)
+            for start in range(0, count, wave_rows):
+                group = prefixes[start : start + wave_rows]
+                rows = group.shape[0]
+                tokens = rows * tail_length
+                if not compact:
+                    token_ids.zero_()
+                    positions.zero_()
+                tail_ids = token_ids[:tokens].view(rows, tail_length)
+                tail_ids[:, :-depth].copy_(prompt[_LONG_TAIL_SHARED_LENGTH:])
+                tail_ids[:, -depth:].copy_(group)
+                positions[:tokens].view(rows, tail_length).copy_(tail_positions)
+                with (
+                    pool.decode_suffix(
+                        _LONG_TAIL_SHARED_LENGTH, tail_length, rows, full_query=True
+                    ),
+                    set_forward_context(
+                        None,
+                        runner.vllm_config,
+                        num_tokens=model_rows,
+                        cudagraph_runtime_mode=CUDAGraphMode.NONE,
+                        batch_descriptor=BatchDescriptor(num_tokens=model_rows),
+                        slot_mapping={},
+                    ),
+                    set_sp_forward_context(
+                        None, runner.vllm_config, model_rows, clear_sp_context=True
+                    ),
+                ):
+                    hidden = runner.model(input_ids=token_ids, positions=positions)
+                last = hidden[tail_length - 1 : tokens : tail_length].contiguous()
+                for head_start in range(0, rows, head_rows):
+                    head_end = min(head_start + head_rows, rows)
+                    output[start + head_start : start + head_end].copy_(
+                        runner.model.compute_logits(last[head_start:head_end])
+                    )
+        finally:
+            pool.reset()
         return output
 
     def _build_cold_prefill(
