@@ -84,7 +84,9 @@ def add_profile_arguments(parser):
     parser.add_argument(
         "--prefill-graph", action="store_true", help="Enable MLU Prefill graph replay"
     )
-    parser.add_argument("--paged-decode", action="store_true", help="Use single-pass paged Decode")
+    parser.add_argument(
+        "--paged-decode", action="store_true", help="Use shared paged KV for Decode"
+    )
     parser.add_argument(
         "--sid-catalog",
         type=Path,
@@ -102,8 +104,8 @@ def resolve_profile(parser, args):
         parser.error("--sid-catalog requires --profile onerec")
     if args.decode_graph and args.width != WIDTH:
         parser.error("--decode-graph requires --width 4")
-    if args.paged_decode and args.width != WIDTH:
-        parser.error("--paged-decode requires --width 4")
+    if args.paged_decode and args.width not in (4, 32, 128):
+        parser.error("--paged-decode requires --width 4, 32, or 128")
     if args.prefill_graph and not args.decode_graph:
         parser.error("--prefill-graph requires --decode-graph")
     if args.qwen_separated_catalog and (args.profile != "qwen3" or args.width <= WIDTH):
@@ -447,7 +449,11 @@ def _released_trace(engine, profile, *, failed=False):
     assert trace["owner_released"] and not trace["native_requests"], trace
     assert not trace["fault_armed"], trace
     assert trace["runner"] == "MLUGRModelRunner", trace
-    if profile.paged_decode:
+    if profile.width > WIDTH:
+        assert trace["kv_pool_type"] == (
+            "MLUWidePagedBeamDecode" if profile.paged_decode else "MLUNativeBeamDecode"
+        ), trace
+    elif profile.paged_decode:
         assert trace["kv_pool_type"] == "MLUPagedBeamKVPool", trace
     assert len(trace["prefill"]) == 1, trace
     graph = trace["graph"]

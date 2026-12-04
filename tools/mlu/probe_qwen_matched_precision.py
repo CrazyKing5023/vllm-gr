@@ -176,25 +176,40 @@ def _edge_scores(case):
 def _cumulative(case, paths):
     edges = _edge_scores(case)
     return {
-        path: float(sum((np.float32(edges[path[:stage]]) for stage in range(1, 4)), np.float32(0)))
+        path: float(
+            sum(
+                (np.float32(edges[path[:stage]]) for stage in range(1, _STAGES + 1)),
+                np.float32(0),
+            )
+        )
         for path in paths
     }
 
 
-def _paired_statistics(reference, observed, paths):
+def _rank_statistics(reference, observed):
+    native_order = sorted(reference, key=reference.__getitem__, reverse=True)
+    gr_positions = {path: index for index, path in enumerate(observed)}
+    inverted = [
+        reference[left] - reference[right]
+        for index, left in enumerate(native_order)
+        for right in native_order[index + 1 :]
+        if gr_positions[left] > gr_positions[right]
+    ]
+    max_inverted_gap = max(inverted, default=0)
+    return {
+        "rank_inversions": len(inverted),
+        "strict_rank_inversions": sum(gap > 0 for gap in inverted),
+        "max_inverted_pair_gap": max_inverted_gap,
+        "rank_within_tolerance": max_inverted_gap <= 2 * _TOLERANCE,
+    }
+
+
+def _paired_statistics(reference, observed, paths, *, require_exact_rank):
     native_scores = _cumulative(reference, paths)
     gr_scores = dict(zip(observed["sequences"], observed["scores"], strict=True))
     summed_gr_edges = _cumulative(observed, paths)
     assert _errors(summed_gr_edges, gr_scores)["max_abs"] < 1e-4
 
-    native_order = sorted(paths, key=native_scores.__getitem__, reverse=True)
-    gr_positions = {path: index for index, path in enumerate(gr_scores)}
-    inverted = [
-        native_scores[left] - native_scores[right]
-        for index, left in enumerate(native_order)
-        for right in native_order[index + 1 :]
-        if gr_positions[left] > gr_positions[right]
-    ]
     by_stage = {}
     for name in ("raw_logit", "logprob"):
         for stage in range(1, _STAGES + 1):
@@ -208,19 +223,20 @@ def _paired_statistics(reference, observed, paths):
             ]
             by_stage.setdefault(stage, {})[name] = _errors(native_edges, gr_edges)
     cumulative = _errors(native_scores, gr_scores)
-    rank_within_tolerance = max(inverted, default=0) <= 2 * _TOLERANCE
+    rank = _rank_statistics(native_scores, gr_scores)
+    passed = cumulative["max_abs"] <= _TOLERANCE and rank["rank_within_tolerance"]
+    if require_exact_rank:
+        passed = passed and rank["strict_rank_inversions"] == 0
     return {
-        "passed": cumulative["max_abs"] <= _TOLERANCE and rank_within_tolerance,
+        "passed": passed,
         "cumulative": cumulative,
-        "rank_inversions": len(inverted),
-        "max_inverted_pair_gap": max(inverted, default=0),
-        "rank_within_tolerance": rank_within_tolerance,
+        **rank,
         "edges_by_stage": by_stage,
     }
 
 
-def run(model, work, width):
-    profile = ProbeProfile(width=width)
+def run(model, work, width, *, canonical_cold_reference=False, paged_decode=False):
+    profile = ProbeProfile(width=width, paged_decode=paged_decode)
     tokenizer = AutoTokenizer.from_pretrained(model, local_files_only=True)
     paths, artifact, artifact_digest, tokenizer_digest = fixture(tokenizer, model, work, profile)
     paths = sorted(paths)
@@ -231,11 +247,19 @@ def run(model, work, width):
     model_config = (model / "config.json").read_bytes()
     vocab_size = json.loads(model_config)["vocab_size"]
     worker = f"{Path(__file__).stem}.MatchedPrecisionExtension"
-    profile_cfg = beam_profile(artifact, artifact_digest, tokenizer_digest, width)
+    profile_cfg = beam_profile(
+        artifact, artifact_digest, tokenizer_digest, width, paged_decode=paged_decode
+    )
     observations = gr_cases(model, profile, prompt, paths, vocab_size, worker, profile_cfg)
     reference = native_cases(model, width, prompt, paths, vocab_size, worker)
     comparisons = {
-        mode: _paired_statistics(reference[mode], observations[mode], paths) for mode in _MODES
+        mode: _paired_statistics(
+            reference["cold" if canonical_cold_reference else mode],
+            observations[mode],
+            paths,
+            require_exact_rank=canonical_cold_reference,
+        )
+        for mode in _MODES
     }
     native_cache_drift = _errors(*(_cumulative(reference[mode], paths) for mode in _MODES))
     gr_paths = [
@@ -244,16 +268,25 @@ def run(model, work, width):
     ]
     gr_cache_drift = _errors(*gr_paths)
     passed = all(row["passed"] for row in comparisons.values())
+    if canonical_cold_reference:
+        gr_cache_drift.update(_rank_statistics(*gr_paths))
+        gr_cache_drift["passed"] = (
+            gr_cache_drift["max_abs"] <= _TOLERANCE
+            and gr_cache_drift["strict_rank_inversions"] == 0
+        )
+        passed = passed and gr_cache_drift["passed"]
     return {
         "status": "passed" if passed else "accuracy_failed",
         "model": "Qwen3-0.6B",
         "model_config_sha256": hashlib.sha256(model_config).hexdigest(),
         "width": width,
+        "paged_decode": paged_decode,
         "prompt": prompt,
         "vocab_size": vocab_size,
         "catalog_digest": artifact_digest,
         "tokenizer_digest": tokenizer_digest,
         "tolerance": _TOLERANCE,
+        "reference_mode": "canonical_cold" if canonical_cold_reference else "matched_cache",
         "runtime": _runtime(),
         "visible_mlu_devices": os.environ.get("MLU_VISIBLE_DEVICES"),
         "native_cache_drift": native_cache_drift,
@@ -268,9 +301,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True, type=Path)
     parser.add_argument("--width", required=True, type=int, choices=(32, 128))
+    parser.add_argument("--paged-decode", action="store_true")
+    parser.add_argument(
+        "--canonical-cold-reference",
+        action="store_true",
+        help="Check both GR cache modes against native cold scores and require stable GR ranking",
+    )
     args = parser.parse_args()
     with TemporaryDirectory(prefix="qwen-mlu-matched-") as directory:
-        report = run(args.model, Path(directory), args.width)
+        report = run(
+            args.model,
+            Path(directory),
+            args.width,
+            canonical_cold_reference=args.canonical_cold_reference,
+            paged_decode=args.paged_decode,
+        )
     print(json.dumps(report))
     return 0 if report["status"] == "passed" else 1
 

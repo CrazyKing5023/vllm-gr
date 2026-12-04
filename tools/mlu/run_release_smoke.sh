@@ -36,8 +36,12 @@ case "$paged_decode" in
   1) execution+=(--paged-decode) ;;
   *) echo "MLU_SMOKE_PAGED_DECODE must be 0 or 1" >&2; exit 2 ;;
 esac
-if [[ $width != 4 && ( $paged_decode == 1 || $mode != eager ) ]]; then
-  echo "Paged Decode and GR graphs require width 4" >&2
+if [[ $width != 4 && $mode != eager ]]; then
+  echo "GR graphs require width 4" >&2
+  exit 2
+fi
+if [[ $paged_decode == 1 && $width != 4 && $width != 32 && $width != 128 ]]; then
+  echo "Paged Decode requires width 4, 32, or 128" >&2
   exit 2
 fi
 if [[ -n ${MLU_IMAGE_DIGEST:-} ]]; then
@@ -108,13 +112,17 @@ if [[ $profile == onerec && $width == 4 && $mode == eager ]]; then
   run_probe startup probe_gr_startup.py "${startup[@]}"
 fi
 run_probe offline probe_gr_beam.py "${options[@]}" "${catalog[@]}" "${execution[@]}" "${reference[@]}" --exercise-failure
+if [[ $profile == qwen3 && $width != 4 && $paged_decode == 1 &&
+  ${MLU_SMOKE_FUNCTIONAL_ONLY:-0} != 1 && ${MLU_SMOKE_QWEN_SEPARATED_CATALOG:-0} != 1 ]]; then
+  run_probe precision probe_qwen_matched_precision.py --width "$width" --paged-decode --canonical-cold-reference
+fi
 run_probe http probe_gr_beam_http.py "${options[@]}" "${catalog[@]}" "${execution[@]}" --offline-report "$output/offline.json" --gr-cli
-if [[ $width == 4 ]]; then
+if [[ $width == 4 || $width == 32 || $width == 128 ]]; then
   lifecycle_case=lifecycle
   if [[ $mode == eager ]]; then
     lifecycle_case=all
   fi
-  run_probe lifecycle probe_gr_beam_lifecycle.py --profile "$profile" "${catalog[@]}" "${execution[@]}" --case "$lifecycle_case"
+  run_probe lifecycle probe_gr_beam_lifecycle.py --profile "$profile" --width "$width" "${catalog[@]}" "${execution[@]}" --case "$lifecycle_case"
 fi
 
 python3 - "$profile" "$width" "$mode" "$paged_decode" "${MLU_IMAGE_DIGEST:-}" <<'PY'

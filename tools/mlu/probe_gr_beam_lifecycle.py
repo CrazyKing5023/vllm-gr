@@ -14,6 +14,7 @@ from functools import wraps
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
+from typing import NoReturn
 
 from msgspec.structs import replace as replace_struct
 from probe_gr_beam import (
@@ -46,6 +47,11 @@ from vllm_gr.v1.beam.batch_contracts import ADMISSION_REJECTED_CODE, materialize
 from vllm_gr.v1.beam.dispatch import GR_RETIRE_RESULT_ATTR, GR_WORKER_RESULT_ATTR
 
 TIMEOUT = 30
+WIDE_EXECUTION = {False: "MLUNativeBeamDecode", True: "MLUWidePagedBeamDecode"}
+
+
+class _NativeDecodeProbeError(RuntimeError):
+    """Trigger an error inside a wide Decode model forward."""
 
 
 class LifecycleProbeExtension:
@@ -80,6 +86,7 @@ class LifecycleProbeExtension:
         self._lifecycle_prefill = {}
         self._lifecycle_gate = None
         self._lifecycle_fault = None
+        self._lifecycle_fault_stage = 0
         self._lifecycle_fault_path = None
         self._lifecycle_shutdown_path = None
         execute = runner.execute_gr_stage
@@ -88,7 +95,20 @@ class LifecycleProbeExtension:
         shutdown = runner.shutdown
 
         def execute_stage(scheduled, *args, **kwargs):
-            result = execute(scheduled, *args, **kwargs)
+            bindings = self._lifecycle_cache_bindings()
+            owner = runner._gr_owner
+            if (
+                bindings
+                and self._lifecycle_fault in ("execute", "paged_execute")
+                and owner is not None
+                and owner.last_stage.stage_index + 1 == self._lifecycle_fault_stage
+            ):
+                self._fail_during_wide_decode(execute, bindings, scheduled, *args, **kwargs)
+            try:
+                result = execute(scheduled, *args, **kwargs)
+            finally:
+                assert self._lifecycle_cache_bindings() == bindings
+                self._lifecycle_check_wide_paged_reset()
             stage = runner._gr_owner.last_stage
             self._lifecycle_events.append(
                 ["execute", stage.session_id, stage.owner_generation, stage.stage_index]
@@ -111,8 +131,7 @@ class LifecycleProbeExtension:
                 if not received:
                     raise TimeoutError("EngineCore never enqueued ABORT for the gated MLU stage")
                 self._lifecycle_events.append(["abort_enqueued", stage.session_id])
-            if stage.stage_index == 0:
-                self._lifecycle_raise("execute", stage.session_id)
+            self._lifecycle_raise("execute", stage.session_id, stage.stage_index)
             return result
 
         def sample_stage(*args, **kwargs):
@@ -122,8 +141,8 @@ class LifecycleProbeExtension:
             self._lifecycle_events.append(
                 ["sample", receipt.session_id, receipt.owner_generation, receipt.stage_index]
             )
+            self._lifecycle_raise("sample", receipt.session_id, receipt.stage_index)
             if receipt.stage_index == 0:
-                self._lifecycle_raise("sample", receipt.session_id)
                 if self._lifecycle_fault == "stale_receipt":
                     self._lifecycle_fault = None
                     receipts[receipt.session_id] = replace(
@@ -134,6 +153,7 @@ class LifecycleProbeExtension:
 
         def retire_stage(*args, **kwargs):
             result = retire(*args, **kwargs)
+            self._lifecycle_check_wide_paged_reset()
             receipt = getattr(result, GR_RETIRE_RESULT_ATTR)
             assert receipt.released
             self._lifecycle_events.append(["retire", receipt.session_id, receipt.owner_generation])
@@ -157,19 +177,70 @@ class LifecycleProbeExtension:
             self._lifecycle_gate = (Path(marker), gate_stage)
         else:
             self._lifecycle_fault = kind
+            self._lifecycle_fault_stage = gate_stage
             self._lifecycle_fault_path = None if marker is None else Path(marker)
             self._lifecycle_shutdown_path = (
                 None if shutdown_marker is None else Path(shutdown_marker)
             )
 
-    def _lifecycle_raise(self, kind, session_id):
-        if self._lifecycle_fault == kind:
+    def _lifecycle_cache_bindings(self):
+        from vllm_gr.v1.worker.mlu.native_decode import MLUNativeBeamDecode
+
+        pool = self.model_runner._gr_attention_execution
+        if not isinstance(pool, MLUNativeBeamDecode):
+            return {}
+        return {name: id(layer.kv_cache) for name, layer in pool._layers.items()}
+
+    def _lifecycle_check_wide_paged_reset(self):
+        from vllm_gr.v1.attention.backends.beam_attn_mlu import _ACTIVE_DECODE
+        from vllm_gr.v1.worker.mlu.native_decode import MLUWidePagedBeamDecode
+
+        pool = self.model_runner._gr_attention_execution
+        if isinstance(pool, MLUWidePagedBeamDecode):
+            assert _ACTIVE_DECODE.get() is None
+            assert pool._paged._prompt_length is None
+            assert pool._packed is None or pool._packed._prompt_length is None
+
+    def _fail_during_wide_decode(self, execute, bindings, *args, **kwargs) -> NoReturn:
+        from vllm_gr.v1.attention.backends.beam_attn_mlu import _ACTIVE_DECODE
+
+        runner = self.model_runner
+        original = runner.model.forward
+        kind = self._lifecycle_fault
+
+        def fail_forward(*args, **kwargs):
+            scratch = self._lifecycle_cache_bindings()
+            if kind == "paged_execute" and _ACTIVE_DECODE.get() is not None:
+                assert scratch == bindings
+                assert runner._gr_attention_execution._paged._prompt_length is not None
+                raise _NativeDecodeProbeError("Injected model forward failure with paged KV active")
+            assert scratch.keys() == bindings.keys()
+            assert all(scratch[name] != bindings[name] for name in bindings)
+            if kind == "paged_execute":
+                return original(*args, **kwargs)
+            raise _NativeDecodeProbeError("Injected model forward failure with scratch KV bound")
+
+        runner.model.forward = fail_forward
+        try:
+            execute(*args, **kwargs)
+        except _NativeDecodeProbeError:
+            assert self._lifecycle_cache_bindings() == bindings
+            self._lifecycle_check_wide_paged_reset()
+            stage = runner._gr_owner.last_stage
+            self._lifecycle_raise(kind, stage.session_id, stage.stage_index)
+        finally:
+            runner.model.forward = original
+        raise AssertionError("Expected failure during the requested native Decode forward")
+
+    def _lifecycle_raise(self, kind, session_id, stage_index):
+        if self._lifecycle_fault == kind and self._lifecycle_fault_stage == stage_index:
             self._lifecycle_fault = None
             self._lifecycle_fault_path.write_text(session_id)
             raise RuntimeError(f"Injected MLU native {kind} exception for {session_id}")
 
     def lifecycle_probe_trace(self):
         from vllm_gr.v1.attention.backends.beam_attn_mlu import MLUPagedBeamKVPool
+        from vllm_gr.v1.worker.mlu.native_decode import MLUWidePagedBeamDecode
 
         runner = self.model_runner
         events, self._lifecycle_events = self._lifecycle_events, []
@@ -179,7 +250,10 @@ class LifecycleProbeExtension:
             "prefill": prefill,
             "owner_released": runner._gr_owner is None,
             "pending_sample": runner._gr_pending_stage_sample,
-            "paged_decode": isinstance(runner._gr_attention_execution, MLUPagedBeamKVPool),
+            "paged_decode": isinstance(
+                runner._gr_attention_execution, (MLUPagedBeamKVPool, MLUWidePagedBeamDecode)
+            ),
+            "attention_execution": type(runner._gr_attention_execution).__name__,
             "native_requests": sorted(runner.req_states.req_id_to_index),
             "graph": runner.gr_graph_status(),
         }
@@ -236,6 +310,7 @@ async def _online_success(serving, prompt, params, expected, label):
         "prefill": trace["prefill"][trace["events"][0][1]],
         "graph": trace["graph"],
         "paged_decode": trace["paged_decode"],
+        "attention_execution": trace["attention_execution"],
     }
 
 
@@ -497,11 +572,13 @@ async def _check_different_prompt_replay(report, args, model, profile, prompt, p
     replay["prompt_token_ids"] = prompt["prompt_token_ids"]
 
 
-async def _fatal(serving, prompt, params, kind, work, processes):
+async def _fatal(serving, prompt, params, kind, work, processes, *, stage_index):
     engine = serving.engine_client
     marker = work / f"{kind}-fault"
     shutdown = work / f"{kind}-shutdown"
-    await engine.collective_rpc("lifecycle_probe_arm", args=(kind, str(marker), str(shutdown)))
+    await engine.collective_rpc(
+        "lifecycle_probe_arm", args=(kind, str(marker), str(shutdown), stage_index)
+    )
     try:
         async with asyncio.timeout(TIMEOUT):
             async for _ in serving.beam_search(prompt, f"fatal_{kind}", params):
@@ -516,7 +593,12 @@ async def _fatal(serving, prompt, params, kind, work, processes):
         while any(process.is_alive() for process in processes):
             await asyncio.sleep(0.01)
     assert marker.is_file() and marker.read_text()
-    return {"fault": kind, "session_id": marker.read_text(), "shutdown_path": shutdown}
+    return {
+        "fault": kind,
+        "stage_index": stage_index,
+        "session_id": marker.read_text(),
+        "shutdown_path": shutdown,
+    }
 
 
 def _processes(engine):
@@ -556,10 +638,17 @@ def _offline_recovery(options, profile, prompt, params, expected):
         assert trace["owner_released"] and not trace["native_requests"], trace
         assert not trace["pending_sample"], trace
         assert trace["paged_decode"] == profile.get("mlu_paged_decode", False), trace
+        if params.beam_width > WIDTH:
+            assert trace["attention_execution"] == WIDE_EXECUTION[trace["paged_decode"]], trace
         events = trace["events"]
         assert [event[0] for event in events] == (["execute", "sample"] * 3 + ["retire"]) * 2
         assert events[6][2] != events[-1][2], events
-    return {"paths": full_paths, "events": events, "processes": _stopped(processes, fatal=False)}
+    return {
+        "paths": full_paths,
+        "events": events,
+        "attention_execution": trace["attention_execution"],
+        "processes": _stopped(processes, fatal=False),
+    }
 
 
 async def run(
@@ -572,14 +661,15 @@ async def run(
     paged_decode=False,
     profile_name="qwen3",
     sid_catalog=None,
+    width=WIDTH,
 ):
     initialize_runtime()
     tokenizer = AutoTokenizer.from_pretrained(model, local_files_only=True)
-    model_profile = ProbeProfile(name=profile_name, sid_catalog=sid_catalog)
+    model_profile = ProbeProfile(name=profile_name, sid_catalog=sid_catalog, width=width)
     legal, artifact, digest, tokenizer_digest = fixture(tokenizer, model, work, model_profile)
     boundaries = model_profile.boundary_tokens
     params = BeamSearchParams(
-        beam_width=WIDTH,
+        beam_width=width,
         max_tokens=3 + len(boundaries),
         temperature=0,
         ignore_eos=True,
@@ -598,7 +688,7 @@ async def run(
         text = "A catalog lookup returns three successive identifiers."
         prompt_ids = (
             tokenizer.encode((text + " ") * 8)[: BLOCK_SIZE + 1]
-            if prefill_graph
+            if prefill_graph or width > WIDTH
             else tokenizer.encode(text)
         )
         alternate_text = "The weather forecast calls for heavy rain over the weekend. "
@@ -610,13 +700,14 @@ async def run(
         assert len(alternate_ids) == len(prompt_ids)
         assert alternate_ids[:BLOCK_SIZE] != prompt_ids[:BLOCK_SIZE]
         alternate_prompt = tokens_input(alternate_ids)
-    options = engine_options(model)
+    options = engine_options(model, width)
     options["worker_extension_cls"] = f"{Path(__file__).stem}.LifecycleProbeExtension"
     options["attention_config"] = {"backend": "CUSTOM"}
     profile = beam_profile(
         artifact,
         digest,
         tokenizer_digest,
+        width,
         decode_graph=decode_graph,
         prefill_graph=prefill_graph,
         paged_decode=paged_decode,
@@ -628,6 +719,7 @@ async def run(
     )
     report = {
         "profile": profile_name,
+        "width": width,
         "artifact_digest": digest,
         "tokenizer_digest": tokenizer_digest,
         "catalog_source": model_profile.catalog_source,
@@ -644,6 +736,8 @@ async def run(
             await engine.collective_rpc("lifecycle_probe_begin")
             report["normal"] = await _online_success(serving, prompt, params, expected, "normal")
             assert report["normal"]["paged_decode"] == paged_decode
+            if width > WIDTH:
+                assert report["normal"]["attention_execution"] == WIDE_EXECUTION[paged_decode]
             for waiting in (True, False):
                 cancelled = await _cancel(
                     serving,
@@ -651,7 +745,7 @@ async def run(
                     params,
                     work,
                     waiting=waiting,
-                    gate_stage=1 if decode_graph or paged_decode else 0,
+                    gate_stage=1 if decode_graph or paged_decode or width > WIDTH else 0,
                 )
                 label = cancelled["case"]
                 cancelled["recovery"] = await _online_success(
@@ -693,12 +787,33 @@ async def run(
     if case == "lifecycle":
         return {"status": "passed", **report}
 
-    for kind in ("execute", "sample") if case == "all" else (case,):
+    if case == "all":
+        faults = (
+            ("execute", "paged_execute", "sample")
+            if width > WIDTH and paged_decode
+            else ("execute", "sample")
+        )
+    else:
+        faults = (case,)
+    for kind in faults:
+        # The saturated Qwen fixture branches after its first Decode, so only
+        # the second Decode enters the paged workspace.
+        fault_stage = 1 if width > WIDTH else 0
+        if kind == "paged_execute" and profile_name == "qwen3":
+            fault_stage = 2
         async with build_async_engine_client_from_engine_args(args) as engine:
             processes = _processes(engine)
             serving = _serving(engine, model, profile_name)
             await engine.collective_rpc("lifecycle_probe_begin")
-            fault = await _fatal(serving, prompt, params, kind, work, processes)
+            fault = await _fatal(
+                serving,
+                prompt,
+                params,
+                kind,
+                work,
+                processes,
+                stage_index=fault_stage,
+            )
         fault["processes"] = _stopped(processes, fatal=True)
         assert fault.pop("shutdown_path").read_text() == "runner_resources_released"
         fault["runner_resources_released"] = True
@@ -712,8 +827,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--profile", choices=("qwen3", "onerec"), default="qwen3")
+    parser.add_argument("--width", type=int, choices=(4, 32, 128), default=WIDTH)
     parser.add_argument("--sid-catalog", type=Path, help="Use this catalog for the OneRec profile")
-    parser.add_argument("--case", choices=("all", "lifecycle", "execute", "sample"), default="all")
+    parser.add_argument(
+        "--case", choices=("all", "lifecycle", "execute", "paged_execute", "sample"), default="all"
+    )
     parser.add_argument("--decode-graph", action="store_true")
     parser.add_argument("--prefill-graph", action="store_true")
     parser.add_argument("--paged-decode", action="store_true")
@@ -722,6 +840,13 @@ def main():
         parser.error("--prefill-graph requires --decode-graph")
     if args.sid_catalog is not None and args.profile != "onerec":
         parser.error("--sid-catalog requires --profile onerec")
+    if args.width > WIDTH:
+        if args.profile == "onerec" and args.sid_catalog is None:
+            parser.error("OneRec --width 32/128 requires --sid-catalog")
+        if args.decode_graph:
+            parser.error("--width 32/128 requires eager Decode")
+    if args.case == "paged_execute" and (args.width <= WIDTH or not args.paged_decode):
+        parser.error("--case paged_execute tests --paged-decode with width 32/128")
     with TemporaryDirectory(prefix="mlu-beam-lifecycle-") as work:
         report = asyncio.run(
             run(
@@ -733,6 +858,7 @@ def main():
                 paged_decode=args.paged_decode,
                 profile_name=args.profile,
                 sid_catalog=args.sid_catalog,
+                width=args.width,
             )
         )
     print(json.dumps(report))

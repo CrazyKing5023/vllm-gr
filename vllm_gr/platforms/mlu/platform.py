@@ -52,7 +52,9 @@ class MLUGRPlatform(GRPlatform, MLUPlatform):
     backend_id = "mlu"
     native_platform_type = MLUPlatform
     vendor_distribution = "vllm-mlu"
-    beam_attention_backend_cls = "vllm_gr.v1.attention.backends.beam_attn_mlu.MLUBeamAttentionBackend"
+    beam_attention_backend_cls = (
+        "vllm_gr.v1.attention.backends.beam_attn_mlu.MLUBeamAttentionBackend"
+    )
     default_worker_decision = True
     supports_unconstrained = True
     supports_dynamic_width = True

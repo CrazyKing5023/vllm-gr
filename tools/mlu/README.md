@@ -182,9 +182,18 @@ the observed BF16 score error intervals and rejects differences above `0.1`.
 
 To isolate cache effects on the full W32 and W128 catalogs, run
 `probe_qwen_matched_precision.py` with the same snapshot and `--width 32` or
-`--width 128`. It compares GR output with native full-vocabulary scores at
-verified matching cache hits. An over-threshold run still writes the per-stage
-and per-path JSON report before exiting with status 1.
+`--width 128`. For the wide eager release profile, pass
+`--canonical-cold-reference` to compare GR cache misses and cache hits with
+the same independently executed cold native reference. The gate is `0.1`
+maximum cumulative error, with no inversions of distinct reference scores.
+The report verifies actual prefill hit counts and also records the score drift
+between the ordinary native cold and warm kernels. The default comparison uses
+native scores for the corresponding cache mode as a diagnostic. An
+over-threshold run still writes the per-stage and per-path JSON report before
+exiting with status 1.
+
+Pass `--paged-decode --canonical-cold-reference` together to qualify wide
+paged execution against the same gate.
 
 ## Verify OneRec-1.7B Video GR Beam
 
@@ -270,6 +279,10 @@ compares concurrent distinct prompts with their serial results. If the
 offline and HTTP probes use a local SID catalog, pass the same
 `--sid-catalog` to the OneRec lifecycle probe.
 
+For eager OneRec widths 32 and 128, set `--width` and pass the wide probe's
+`--sid-catalog`. The lifecycle probe injects both native failures in the first
+Decode stage and verifies the original KV bindings after the forward fails.
+
 ## Profile the Qwen3 MLU graph modes
 
 Keep the same installed wheel, model snapshot, fixture, MLU and cache mode
@@ -290,6 +303,14 @@ For a OneRec paged/split comparison, set `--profile onerec` with the OneRec
 snapshot. Repeat each cache mode with and without `--paged-decode` on the
 same device. The report includes the selected KV pool and its persistent
 workspace size under `private_kv_bytes`.
+
+Use `--width 32` or `--width 128` to measure wide eager Beam. For OneRec,
+pass the same `--sid-catalog` as the precision probe. Compare runs with the
+same catalog and prompt lengths. The report includes the number of catalog
+paths to distinguish a full workload from an underfilled one.
+Measure native replay and shared KV as separate runs on the same MLU. Add
+`--paged-decode` for the shared KV run. Repeat for `--cache cold` and
+`--cache warm`.
 
 For placement and transfer analysis, add `--trace-output /path/to/trace.json`
 to an instrumented run. The profiler captures one additional request after

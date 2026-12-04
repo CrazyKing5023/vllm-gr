@@ -42,7 +42,7 @@ _NATIVE_BATCH_QUEUE = "vllm_mlu.v1.engine.core.EngineCore_MluHijack.step_with_ba
 _GR_WORKER = "vllm_gr.v1.worker.mlu.worker.MLUGRWorker"
 _GR_RUNNER = "vllm_gr.v1.worker.mlu.model_runner.MLUGRModelRunner"
 _GR_PLATFORM = "vllm_gr.platforms.mlu.platform.MLUGRPlatform"
-_GR_REJECTION = "MLU GR requires an enabled single-Trie platform table with max_top_k=4"
+_GR_REJECTION = "MLU GR requires an enabled canonical platform table with max_top_k=4"
 
 
 def require(condition: bool, message: str) -> None:

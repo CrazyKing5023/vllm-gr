@@ -18,12 +18,12 @@ from tempfile import TemporaryDirectory
 import numpy as np
 import torch
 from probe_gr_beam import (
-    WIDTH,
-    ProbeProfile,
+    add_profile_arguments,
     beam_profile,
     engine_options,
     fixture,
     fixture_prompts,
+    resolve_profile,
 )
 from transformers import AutoTokenizer
 
@@ -94,7 +94,8 @@ class PerformanceProbeExtension:
             pool = runner._gr_attention_execution
             if hasattr(pool, "prepare_prompt"):
                 wrap(pool, "prepare_prompt", lambda: "paged_prompt_copy")
-            wrap(pool, "reorder", lambda: "kv_reorder")
+            if hasattr(pool, "reorder"):
+                wrap(pool, "reorder", lambda: "kv_reorder")
             wrap(runner, "retire_gr_stage", lambda: "retirement")
 
         prefill = runner._prefill_logits
@@ -141,19 +142,20 @@ def run(model, work, *, iterations, cache, instrument_device, profile, trace_out
             [boundaries["begin_token"], boundaries["end_token"]]
         )
         legal = {(begin, *path, end) for path in legal}
-    options = engine_options(model)
+    options = engine_options(model, profile.width)
     options["attention_config"] = {"backend": "CUSTOM"}
     options["worker_extension_cls"] = f"{Path(__file__).stem}.PerformanceProbeExtension"
     gr = beam_profile(
         artifact,
         artifact_digest,
         tokenizer_digest,
+        profile.width,
         decode_graph=profile.decode_graph,
         prefill_graph=profile.prefill_graph,
         paged_decode=profile.paged_decode,
     )
     params = BeamSearchParams(
-        beam_width=WIDTH,
+        beam_width=profile.width,
         max_tokens=3 + len(boundaries),
         temperature=0,
         ignore_eos=True,
@@ -168,7 +170,7 @@ def run(model, work, *, iterations, cache, instrument_device, profile, trace_out
             [{"prompt_token_ids": prompt, "cache_salt": salt}], params, output_mode="compact"
         )
         sequences = [seq.token_ids for seq in result.sequences]
-        assert len(sequences) == WIDTH and set(sequences) == legal, sequences
+        assert len(sequences) == len(legal) and set(sequences) == legal, sequences
         assert all(seq.finish_reason == "length" for seq in result.sequences), result
         return sequences
 
@@ -204,7 +206,8 @@ def run(model, work, *, iterations, cache, instrument_device, profile, trace_out
         "prompt_token_ids": prompt,
         "sequences": expected,
         "cache": cache,
-        "width": WIDTH,
+        "width": profile.width,
+        "catalog_paths": len(legal),
         "profile": profile.name,
         "paged_decode": profile.paged_decode,
         "instrument_device": instrument_device,
@@ -222,7 +225,6 @@ def run(model, work, *, iterations, cache, instrument_device, profile, trace_out
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True, type=Path)
-    parser.add_argument("--profile", choices=("qwen3", "onerec"), default="qwen3")
     parser.add_argument("--cache", required=True, choices=("cold", "warm"))
     parser.add_argument("--iterations", required=True, type=int)
     parser.add_argument("--instrument-device", action="store_true")
@@ -231,14 +233,11 @@ def main():
         type=Path,
         help="Write a CPU/MLU Chrome trace of one request outside the measured iterations",
     )
-    parser.add_argument("--decode-graph", action="store_true")
-    parser.add_argument("--prefill-graph", action="store_true")
-    parser.add_argument("--paged-decode", action="store_true")
+    add_profile_arguments(parser)
     args = parser.parse_args()
     if args.iterations < 1:
         parser.error("--iterations must be positive")
-    if args.prefill_graph and not args.decode_graph:
-        parser.error("--prefill-graph requires --decode-graph")
+    profile = resolve_profile(parser, args)
     if args.trace_output is not None:
         args.trace_output = args.trace_output.resolve()
         args.trace_output.parent.mkdir(parents=True, exist_ok=True)
@@ -250,12 +249,7 @@ def main():
             cache=args.cache,
             instrument_device=args.instrument_device,
             trace_output=args.trace_output,
-            profile=ProbeProfile(
-                name=args.profile,
-                decode_graph=args.decode_graph,
-                prefill_graph=args.prefill_graph,
-                paged_decode=args.paged_decode,
-            ),
+            profile=profile,
         )
     print(json.dumps(report))
 
