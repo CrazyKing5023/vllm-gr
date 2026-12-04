@@ -5,9 +5,11 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from typing import TYPE_CHECKING
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, overload
 
 import torch
 from vllm.config import CUDAGraphMode
@@ -23,20 +25,35 @@ from vllm_gr.v1.attention.backends.beam_attn_mlu import (
 )
 
 if TYPE_CHECKING:
+    from typing import Any
+
     from vllm.model_executor.layers.attention.attention import Attention
     from vllm.v1.kv_cache_interface import KVCacheSpec
 
     from .model_runner import MLUGRModelRunner
+    from .streaming_head import CompactBeamScores, MLUConstrainedProjection
 
 
 _MAX_WIDE_PAGED_SCORE_TOKENS = 64
 _MAX_STANDARD_PACKED_SCORE_TOKENS = 160
 _MAX_SHORT_QUERY_SCORE_TOKENS = 191
-_MAX_WIDE_PACKED_SCORE_TOKENS = 384
+_MAX_WIDE_PACKED_SCORE_TOKENS = 511
 _MAX_LONG_PACKED_REQUESTS = 8
 _PACKED_TILE_TOKENS = 2048
 _RAGGED_SCORE_WIDTH = 4
 _MAX_RAGGED_SCORE_TOKENS = 64
+# Up to four prompts, each with both suffix depths, can need exact replay
+# in a single batch. Packed waves do not consume entries in this cache.
+_MAX_NATIVE_GRAPH_LENGTHS = 8
+
+
+@dataclass(slots=True)
+class _ColdPrefillBuffers:
+    positions: torch.Tensor
+    token_ids: torch.Tensor | None
+    slots: dict[str, torch.Tensor]
+    attention: dict[str, Any]
+    pages: int
 
 
 def uses_native_decode(width: int) -> bool:
@@ -46,11 +63,16 @@ def uses_native_decode(width: int) -> bool:
 
 def _packed_score_limit(num_heads: int, num_kv_heads: int, head_size: int) -> int:
     # The long-span dispatch is qualified for the OneRec/Qwen3-0.6B head shape.
-    # Native prefix activations can vary with the seed continuation at longer
-    # score lengths, so the scorer replays above the qualified limit.
+    # Native prefix activations can vary with the seed continuation starting
+    # at a score length of 512, so replay uses the exact native geometry there.
     if (num_heads, num_kv_heads, head_size) == (16, 8, 128):
         return _MAX_WIDE_PACKED_SCORE_TOKENS
     return _MAX_STANDARD_PACKED_SCORE_TOKENS
+
+
+def _packed_tile_tokens(length: int) -> int:
+    """Preserve eight continuations per long wave without growing short pools."""
+    return max(_PACKED_TILE_TOKENS, length * _MAX_LONG_PACKED_REQUESTS)
 
 
 def _packed_waves(
@@ -101,6 +123,7 @@ class MLUNativeBeamDecode:
             name: layer.kv_cache.new_empty((capacity, *layer.kv_cache.shape[1:]))
             for name, layer in layers.items()
         }
+        self._cold_graph_buffers: OrderedDict[int, _ColdPrefillBuffers] = OrderedDict()
 
     @property
     def device_bytes(self) -> int:
@@ -131,18 +154,28 @@ class MLUNativeBeamDecode:
             raise ValueError("Invalid MLU native Beam replay geometry")
 
         output = torch.zeros((width, runner.vocab_size), dtype=runner.dtype, device=runner.device)
-        token_ids = torch.empty((length,), dtype=torch.int32, device=runner.device)
-        token_ids[:prompt_length].copy_(prompt)
-        with self._cold_prefill(runner, length) as positions:
+        graph = runner._gr_decode_graph if depth and prefixes.shape[0] > 1 else None
+        with self._cold_prefill(runner, length, cache_for_graph=graph is not None) as positions:
+            token_ids = (
+                torch.empty_like(positions)
+                if graph is None
+                else self._cold_graph_buffers[length].token_ids
+            )
+            assert token_ids is not None
+            token_ids[:prompt_length].copy_(prompt)
             for index, prefix in enumerate(prefixes):
                 if depth:
                     token_ids[prompt_length:].copy_(prefix)
-                hidden = runner.model(input_ids=token_ids, positions=positions)
+                if graph is None:
+                    hidden = runner.model(input_ids=token_ids, positions=positions)
+                else:
+                    hidden = graph.run_native_scoring(runner.model, token_ids, positions)
                 output[index : index + 1].copy_(runner.model.compute_logits(hidden[-1:]))
         return output
 
-    @contextmanager
-    def _cold_prefill(self, runner: MLUGRModelRunner, length: int) -> Iterator[torch.Tensor]:
+    def _build_cold_prefill(
+        self, runner: MLUGRModelRunner, length: int, *, cache_for_graph: bool
+    ) -> _ColdPrefillBuffers:
         device = runner.device
         positions = torch.arange(length, dtype=torch.int32, device=device)
         slots = positions.to(torch.int64)
@@ -169,25 +202,50 @@ class MLUNativeBeamDecode:
             seq_start_loc=query_offsets_device,
             infer_mode=MLUInferMode.PREFILL_ONLY,
         )
+        token_ids = torch.empty_like(positions) if cache_for_graph else None
+        return _ColdPrefillBuffers(
+            positions, token_ids, dict.fromkeys(self._layers, slots), attention, pages
+        )
 
+    @contextmanager
+    def _cold_prefill(
+        self, runner: MLUGRModelRunner, length: int, *, cache_for_graph: bool = False
+    ) -> Iterator[torch.Tensor]:
+        if not cache_for_graph:
+            buffers = self._build_cold_prefill(runner, length, cache_for_graph=False)
+        else:
+            # These buffers describe a single cold sequence backed by this
+            # pool's scratch pages. Keep the exact native metadata address
+            # stable across graph replay without touching scheduler KV.
+            buffers = self._cold_graph_buffers.get(length)
+            if buffers is None:
+                buffers = self._build_cold_prefill(runner, length, cache_for_graph=True)
+                if len(self._cold_graph_buffers) == _MAX_NATIVE_GRAPH_LENGTHS:
+                    self._cold_graph_buffers.popitem(last=False)
+                self._cold_graph_buffers[length] = buffers
+            self._cold_graph_buffers.move_to_end(length)
         native = {name: layer.kv_cache for name, layer in self._layers.items()}
         try:
             for name, layer in self._layers.items():
-                layer.kv_cache = self._scratch[name][:pages]
+                layer.kv_cache = self._scratch[name][: buffers.pages]
             with (
                 set_forward_context(
-                    attention,
+                    buffers.attention,
                     runner.vllm_config,
                     num_tokens=length,
                     cudagraph_runtime_mode=CUDAGraphMode.NONE,
                     batch_descriptor=BatchDescriptor(num_tokens=length),
-                    slot_mapping=dict.fromkeys(self._layers, slots),
+                    slot_mapping=buffers.slots,
                 ),
                 set_sp_forward_context(
-                    attention, runner.vllm_config, length, positions=positions, model=runner.model
+                    buffers.attention,
+                    runner.vllm_config,
+                    length,
+                    positions=buffers.positions,
+                    model=runner.model,
                 ),
             ):
-                yield positions
+                yield buffers.positions
         finally:
             for name, layer in self._layers.items():
                 layer.kv_cache = native[name]
@@ -216,7 +274,7 @@ class MLUWidePagedBeamDecode(MLUNativeBeamDecode):
             total += MLUPackedBeamKVPool.estimate_device_bytes(
                 specs,
                 packed_length,
-                _PACKED_TILE_TOKENS,
+                _packed_tile_tokens(packed_length),
                 full_query_heads=num_attention_heads
                 if packed_length > _MAX_SHORT_QUERY_SCORE_TOKENS
                 else 0,
@@ -245,7 +303,7 @@ class MLUWidePagedBeamDecode(MLUNativeBeamDecode):
             MLUPackedBeamKVPool(
                 layers,
                 max_prompt_length=packed_length,
-                tile_tokens=_PACKED_TILE_TOKENS,
+                tile_tokens=_packed_tile_tokens(packed_length),
                 full_query_heads=num_attention_heads
                 if packed_length > _MAX_SHORT_QUERY_SCORE_TOKENS
                 else 0,
@@ -259,13 +317,37 @@ class MLUWidePagedBeamDecode(MLUNativeBeamDecode):
         packed_bytes = self._packed.device_bytes if self._packed is not None else 0
         return super().device_bytes + self._paged.device_bytes + packed_bytes
 
+    @overload
     def score(
         self,
         runner: MLUGRModelRunner,
         prompt: torch.Tensor,
         prefixes: torch.Tensor,
         width: int,
-    ) -> torch.Tensor:
+        *,
+        scorer: None = None,
+    ) -> torch.Tensor: ...
+
+    @overload
+    def score(
+        self,
+        runner: MLUGRModelRunner,
+        prompt: torch.Tensor,
+        prefixes: torch.Tensor,
+        width: int,
+        *,
+        scorer: MLUConstrainedProjection | None,
+    ) -> torch.Tensor | CompactBeamScores: ...
+
+    def score(
+        self,
+        runner: MLUGRModelRunner,
+        prompt: torch.Tensor,
+        prefixes: torch.Tensor,
+        width: int,
+        *,
+        scorer: MLUConstrainedProjection | None = None,
+    ) -> torch.Tensor | CompactBeamScores:
         count, depth = prefixes.shape
         prompt_length = prompt.numel()
         length = prompt_length + depth
@@ -283,7 +365,7 @@ class MLUWidePagedBeamDecode(MLUNativeBeamDecode):
             # arithmetic differs from the BF16 cold reference.
             assert self._packed is not None
             pool = self._packed
-            capacity = min(capacity, _PACKED_TILE_TOKENS // length)
+            capacity = min(capacity, _packed_tile_tokens(length) // length)
             if length > _MAX_STANDARD_PACKED_SCORE_TOKENS:
                 # The long-span BF16 kernel can change arithmetic with short
                 # queries or larger request groups, even on the same Q/K/V.
@@ -302,7 +384,11 @@ class MLUWidePagedBeamDecode(MLUNativeBeamDecode):
             torch.arange(prompt_length, length, dtype=torch.int32, device=device)
         )
         token_ids = torch.zeros(length, dtype=torch.int32, device=device)
-        logits = torch.zeros((width, runner.vocab_size), dtype=runner.dtype, device=device)
+        logits = (
+            torch.zeros((width, runner.vocab_size), dtype=runner.dtype, device=device)
+            if scorer is None
+            else None
+        )
         try:
             pool.prepare_prompt(block_ids, prompt_length, source_caches=self._prefix_caches())
             for start in range(0, count, capacity):
@@ -338,11 +424,23 @@ class MLUWidePagedBeamDecode(MLUNativeBeamDecode):
                             runner.model,
                             token_ids,
                             positions,
+                            generation=(
+                                runner._gr_owner.last_stage.owner_generation
+                                if runner._gr_owner is not None
+                                else None
+                            ),
                         )
                 last = hidden[depth - 1 : tokens : depth].contiguous()
-                logits[start : start + rows].copy_(runner.model.compute_logits(last))
+                if scorer is None:
+                    assert logits is not None
+                    logits[start : start + rows].copy_(runner.model.compute_logits(last))
+                else:
+                    scorer.store(last, ((0, start, start + rows),))
         finally:
             pool.reset()
+        if scorer is not None:
+            return scorer.output()
+        assert logits is not None
         return logits
 
 
@@ -374,7 +472,7 @@ class MLUBatchedNativeBeamDecode(MLUNativeBeamDecode):
             width,
             max_batch,
             packed_length,
-            tile_tokens=_PACKED_TILE_TOKENS,
+            tile_tokens=_packed_tile_tokens(packed_length),
             full_query_heads=num_attention_heads
             if packed_length > _MAX_SHORT_QUERY_SCORE_TOKENS
             else 0,
@@ -401,7 +499,7 @@ class MLUBatchedNativeBeamDecode(MLUNativeBeamDecode):
             width,
             max_batch,
             max_prompt_length=packed_length,
-            tile_tokens=_PACKED_TILE_TOKENS,
+            tile_tokens=_packed_tile_tokens(packed_length),
             full_query_heads=num_attention_heads
             if packed_length > _MAX_SHORT_QUERY_SCORE_TOKENS
             else 0,
@@ -418,7 +516,9 @@ class MLUBatchedNativeBeamDecode(MLUNativeBeamDecode):
         prefixes: torch.Tensor,
         active_rows: torch.Tensor,
         active_counts: tuple[int, ...],
-    ) -> torch.Tensor:
+        *,
+        scorer: MLUConstrainedProjection | None = None,
+    ) -> torch.Tensor | CompactBeamScores:
         batch, width, depth = prefixes.shape
         prompt_lengths = tuple(prompt.numel() for prompt in prompts)
         if (
@@ -438,6 +538,17 @@ class MLUBatchedNativeBeamDecode(MLUNativeBeamDecode):
             and max_dense_tokens <= _MAX_RAGGED_SCORE_TOKENS
             and width * sum(length + depth for length in prompt_lengths) <= _PACKED_TILE_TOKENS
         )
+        if ragged or max(prompt_lengths) + depth > self._packed_score_limit:
+            # Keep the stage's representation uniform when any member needs
+            # the native logits fallback.
+            scorer = None
+        prompt_slots = list(range(batch))
+        if not ragged:
+            # Native dense geometry remains per length. Map those prefixes
+            # into canonical slots so a permutation of the incoming requests
+            # can replay the same packed graph without changing result order.
+            for slot, item in enumerate(sorted(prompt_slots, key=prompt_lengths.__getitem__)):
+                prompt_slots[item] = slot
         sizes: dict[int, list[int]] = {}
         fallback = []
         active_rows = active_rows.view(batch, width)
@@ -455,18 +566,31 @@ class MLUBatchedNativeBeamDecode(MLUNativeBeamDecode):
                 tokens = torch.cat((prompt, row[0]))
                 with self._cold_prefill(runner, length) as positions:
                     runner.model(input_ids=tokens, positions=positions)
-                packed.copy_prompt(item, prompt_length, self._prefix_caches())
+                packed.copy_prompt(prompt_slots[item], prompt_length, self._prefix_caches())
                 sizes.setdefault(length, []).append(item)
             if ragged:
                 # Preserve the previously qualified short, unequal-length W4 batch.
                 groups = tuple((item, 0, width) for item in range(batch))
-                return self._score_wave(
-                    runner, prefixes, active_rows, prompt_lengths, groups, max_dense_tokens
+                ragged_logits = self._score_wave(
+                    runner,
+                    prefixes,
+                    active_rows,
+                    prompt_lengths,
+                    groups,
+                    max_dense_tokens,
+                    prompt_slots=prompt_slots,
                 )
-            scores = torch.zeros(
-                (batch, width, runner.vocab_size), dtype=runner.dtype, device=runner.device
+                assert ragged_logits is not None
+                return ragged_logits
+            scores = (
+                torch.zeros(
+                    (batch, width, runner.vocab_size), dtype=runner.dtype, device=runner.device
+                )
+                if scorer is None
+                else None
             )
             for item in fallback:
+                assert scores is not None
                 scores[item].copy_(
                     super().score(
                         runner, prompts[item], prefixes[item, : active_counts[item]], width
@@ -475,18 +599,31 @@ class MLUBatchedNativeBeamDecode(MLUNativeBeamDecode):
             for length, items in sizes.items():
                 # Different P+d shapes can select different BF16 dense kernels.
                 # Use the native dense extent for each group of matching lengths.
-                capacity = min(length // depth, _PACKED_TILE_TOKENS // length)
+                capacity = min(length // depth, _packed_tile_tokens(length) // length)
                 if length > _MAX_STANDARD_PACKED_SCORE_TOKENS:
                     capacity = min(capacity, _MAX_LONG_PACKED_REQUESTS)
                 for groups in _packed_waves(items, active_counts, capacity):
                     logits = self._score_wave(
-                        runner, prefixes, active_rows, prompt_lengths, groups, length
+                        runner,
+                        prefixes,
+                        active_rows,
+                        prompt_lengths,
+                        groups,
+                        length,
+                        prompt_slots=prompt_slots,
+                        scorer=scorer,
                     )
+                    if scorer is not None:
+                        continue
+                    assert scores is not None and logits is not None
                     offset = 0
                     for item, start, stop in groups:
                         end = offset + stop - start
                         scores[item, start:stop].copy_(logits[offset:end])
                         offset = end
+            if scorer is not None:
+                return scorer.output()
+            assert scores is not None
             return scores.flatten(0, 1)
         finally:
             packed.reset()
@@ -499,7 +636,10 @@ class MLUBatchedNativeBeamDecode(MLUNativeBeamDecode):
         prompt_lengths: tuple[int, ...],
         groups: tuple[tuple[int, int, int], ...],
         dense_tokens: int,
-    ) -> torch.Tensor:
+        *,
+        prompt_slots: list[int],
+        scorer: MLUConstrainedProjection | None = None,
+    ) -> torch.Tensor | None:
         depth = prefixes.shape[2]
         packed = self._packed
         token_ids = torch.zeros(dense_tokens, dtype=torch.int32, device=runner.device)
@@ -514,7 +654,7 @@ class MLUBatchedNativeBeamDecode(MLUNativeBeamDecode):
             positions[token_count:end].view(count, depth).copy_(steps + prompt_lengths[item])
             active.append(active_rows[item, start:stop])
             token_count = end
-        layout = tuple((item, stop - start) for item, start, stop in groups)
+        layout = tuple((prompt_slots[item], stop - start) for item, start, stop in groups)
         full_query = dense_tokens > _MAX_SHORT_QUERY_SCORE_TOKENS
         with (
             packed.decode_wave(layout, depth, torch.cat(active), full_query=full_query),
@@ -532,11 +672,23 @@ class MLUBatchedNativeBeamDecode(MLUNativeBeamDecode):
             if graph is None:
                 hidden = runner.model(input_ids=token_ids, positions=positions)
             else:
-                geometry = tuple((item, prompt_lengths[item], count) for item, count in layout)
+                geometry = tuple(
+                    (prompt_slots[item], prompt_lengths[item], stop - start)
+                    for item, start, stop in groups
+                )
                 hidden = graph.run_scoring(
                     ("batch", id(packed), geometry, depth, dense_tokens, full_query),
                     runner.model,
                     token_ids,
                     positions,
+                    generation=(
+                        runner._gr_owner.last_stage.owner_generation
+                        if runner._gr_owner is not None
+                        else None
+                    ),
                 )
-        return runner.model.compute_logits(hidden[depth - 1 : token_count : depth].contiguous())
+        last = hidden[depth - 1 : token_count : depth].contiguous()
+        if scorer is not None:
+            scorer.store(last, groups)
+            return None
+        return runner.model.compute_logits(last)

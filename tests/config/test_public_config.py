@@ -85,26 +85,30 @@ def test_default_document_declares_every_public_option() -> None:
     assert gr_config_to_mapping(config)["gr"] == settings
 
 
-def test_mlu_paged_decode_uses_public_settings_and_worker_snapshot(tmp_path: Path) -> None:
-    assert not load_gr_config().deployment.mlu_paged_decode
+@pytest.mark.parametrize("option", ["mlu_paged_decode", "mlu_streaming_head"])  # type: ignore[misc]
+def test_mlu_options_use_public_settings_and_worker_snapshot(tmp_path: Path, option: str) -> None:
+    assert not getattr(load_gr_config().deployment, option)
     path = tmp_path / "mlu.yaml"
-    path.write_text("gr:\n  mlu_paged_decode: true\n", encoding="utf-8")
+    path.write_text(f"gr:\n  {option}: true\n", encoding="utf-8")
     driver = SimpleNamespace(additional_config={})
     load_gr_config(path).write_to_vllm_config(driver)
     wire = json.loads(json.dumps(driver.additional_config))
-    assert wire["vllm_gr"]["gr"]["mlu_paged_decode"] is True
+    assert wire["vllm_gr"]["gr"][option] is True
     worker = GRConfig.from_vllm_config(SimpleNamespace(additional_config=wire))
-    assert worker.deployment.mlu_paged_decode
-    overridden = load_gr_config(path, overrides={"mlu_paged_decode": False})
-    assert not overridden.deployment.mlu_paged_decode
+    assert getattr(worker.deployment, option)
+    overridden = load_gr_config(path, overrides={option: False})
+    assert not getattr(overridden.deployment, option)
 
 
 def test_performance_gate_emits_server_config(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from vllm import platforms
+
     from benchmarks.beam_search import measure_latency
     from tools.constraints import build_constraint_table
 
+    monkeypatch.setattr(platforms, "current_platform", SimpleNamespace(device_type="cuda"))
     digests = ("sha256:" + "a" * 64, "sha256:" + "b" * 64)
     monkeypatch.setattr(
         build_constraint_table, "build_constraint_table", lambda **kwargs: (*digests, None)
@@ -227,6 +231,7 @@ def test_resolved_widths_survive_worker_transport(config: GRConfig) -> None:
         ({"prefill_token_buckets": (256, 128)}, "strictly increasing"),
         ({"prefix_calibration_path": "relative.yaml"}, "absolute"),
         ({"mlu_paged_decode": 1}, "mlu_paged_decode requires a boolean"),
+        ({"mlu_streaming_head": 1}, "mlu_streaming_head requires a boolean"),
     ],
 )
 def test_python_deployment_rejects_invalid_settings(
@@ -484,8 +489,9 @@ def test_startup_logs_the_complete_public_snapshot(monkeypatch: pytest.MonkeyPat
 
 
 @pytest.mark.parametrize("backend", ["cuda", "npu"])  # type: ignore[misc]
-def test_mlu_paged_decode_rejected_before_non_mlu_native_setup(
-    backend: str, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("option", ["mlu_paged_decode", "mlu_streaming_head"])  # type: ignore[misc]
+def test_mlu_options_rejected_before_non_mlu_native_setup(
+    backend: str, option: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from vllm_gr.engine import arg_utils_gr
 
@@ -495,8 +501,8 @@ def test_mlu_paged_decode_rejected_before_non_mlu_native_setup(
     monkeypatch.setattr(
         arg_utils_gr, "origin_create_engine_config", lambda *a: pytest.fail("native setup ran")
     )
-    args = SimpleNamespace(additional_config={"vllm_gr": {"gr": {"mlu_paged_decode": True}}})
-    with pytest.raises(ValueError, match="gr.mlu_paged_decode requires the MLU backend"):
+    args = SimpleNamespace(additional_config={"vllm_gr": {"gr": {option: True}}})
+    with pytest.raises(ValueError, match=rf"gr\.{option} requires the MLU backend"):
         arg_utils_gr.create_engine_config(args)
 
 

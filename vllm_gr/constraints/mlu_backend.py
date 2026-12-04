@@ -117,6 +117,15 @@ class MLUConstraintBackend:
     def select(self, logits: torch.Tensor, metadata: ConstraintMetadata) -> ConstraintOutput:
         return self._select(logits, metadata, check_trie_id_range=True)
 
+    def projection_candidates(
+        self, metadata: ConstraintMetadata
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return legal IDs and validity for an admitted streamed Decode stage."""
+        tensors = self._tensors
+        if tensors is None:
+            raise RuntimeError("MLU constraint backend is closed")
+        return self._candidates(tensors, metadata)
+
     def select_admitted(
         self, logits: torch.Tensor, metadata: ConstraintMetadata
     ) -> ConstraintOutput:

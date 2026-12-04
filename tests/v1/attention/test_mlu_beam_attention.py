@@ -66,20 +66,54 @@ class TestMLUBeamAttention(unittest.TestCase):
         prefixes = torch.zeros((2, width, 1), dtype=torch.int32)
         mask = torch.ones(2 * width, dtype=torch.bool)
 
-        def score_wave(_runner, _prefixes, _active, _lengths, groups, dense_tokens):
+        def score_wave(
+            _runner,
+            _prefixes,
+            _active,
+            _lengths,
+            groups,
+            dense_tokens,
+            *,
+            prompt_slots,
+            scorer=None,
+        ):
+            if scorer is not None:
+                scorer.waves.append((groups, dense_tokens))
+                return None
             rows = sum(stop - start for _, start, stop in groups)
             return torch.full((rows, runner.vocab_size), dense_tokens, dtype=runner.dtype)
 
+        compact_result = object()
+        projection = SimpleNamespace(waves=[], output=lambda: compact_result)
         with (
             patch.object(scorer, "_cold_prefill", side_effect=lambda *_: nullcontext(None)),
             patch.object(scorer, "_prefix_caches", return_value={}),
             patch.object(scorer, "_score_wave", side_effect=score_wave) as wave,
         ):
             scores = scorer.score_batch(runner, prompts, prefixes, mask, (width, width))
+            compact = scorer.score_batch(
+                runner, prompts, prefixes, mask, (width, width), scorer=projection
+            )
+            reordered_scores = scorer.score_batch(
+                runner, prompts[::-1], prefixes, mask, (width, width)
+            )
 
-        self.assertEqual([call.args[-1] for call in wave.call_args_list], [26, 26, 43])
+        self.assertIs(compact, compact_result)
+        self.assertEqual(
+            [call.args[-1] for call in wave.call_args_list], [26, 26, 43] * 2 + [43, 26, 26]
+        )
+        self.assertEqual(
+            [call.kwargs["prompt_slots"] for call in wave.call_args_list],
+            [[0, 1]] * 6 + [[1, 0]] * 3,
+        )
+        self.assertEqual(
+            projection.waves,
+            [(((0, 0, 26),), 26), (((0, 26, 32),), 26), (((1, 0, 32),), 43)],
+        )
         torch.testing.assert_close(scores[:width], torch.full_like(scores[:width], 26))
         torch.testing.assert_close(scores[width:], torch.full_like(scores[width:], 43))
+        torch.testing.assert_close(reordered_scores[:width], scores[width:])
+        torch.testing.assert_close(reordered_scores[width:], scores[:width])
 
     @torch.inference_mode()
     def test_ragged_packed_suffix_matches_independent_native_attention(self) -> None:

@@ -14,6 +14,8 @@ from vllm_gr.constraints.backend import ConstraintBackend, ConstraintMetadata
 from vllm_gr.ops.unconstrained_topk import select_unconstrained_candidates
 from vllm_gr.v1.beam.batch_contracts import BeamBatchFailure, BeamOutputOptions, BeamOutputSequence
 
+from .streaming_head import CompactBeamScores
+
 if TYPE_CHECKING:
     from vllm_gr.v1.beam.execution_batch import BeamBatchExecutionView
 
@@ -113,7 +115,7 @@ class MLUBeamState:
     @torch.no_grad()
     def advance(
         self,
-        logits: torch.Tensor,
+        logits: torch.Tensor | CompactBeamScores,
         backend: ConstraintBackend | None,
         *,
         item_index: int,
@@ -143,35 +145,40 @@ class MLUBeamState:
             raise ValueError("MLU Beam candidate expansion cannot fill the stage width")
 
         rows = batch * input_width
-        if step and logits.ndim == 2 and logits.shape[0] == batch * width and input_width < width:
-            # The native model can retain its fixed physical decode shape.
-            logits = logits.reshape(batch, width, -1)[:, :input_width].reshape(rows, -1)
-            logits = logits.contiguous()
-        if logits.ndim != 2 or logits.shape[0] != rows or logits.device != self._prefixes.device:
-            raise ValueError(f"MLU Beam expected {rows} logits rows on {self._prefixes.device}")
-        if backend is None:
-            candidates = select_unconstrained_candidates(logits, self._temperature, candidate_width)
+        if isinstance(logits, CompactBeamScores):
+            candidates = logits.candidates
+            invalid_rows = logits.invalid_rows
+            if candidates.token_ids.shape != (rows, candidate_width):
+                raise ValueError("MLU compact candidate shape disagrees with the active stage")
         else:
-            prefixes = self._prefixes.view(batch, width, CONSTRAINT_TABLE_MAX_DECODE_STEPS)[
-                :, :input_width
-            ]
-            trie_ids = None
-            if self._trie_ids is not None:
-                trie_ids = (
-                    self._trie_ids.view(batch, width)[:, :input_width].reshape(rows).contiguous()
+            if (
+                step
+                and logits.ndim == 2
+                and logits.shape[0] == batch * width
+                and input_width < width
+            ):
+                # The native model can retain its fixed physical decode shape.
+                logits = logits.reshape(batch, width, -1)[:, :input_width].reshape(rows, -1)
+                logits = logits.contiguous()
+            if (
+                logits.ndim != 2
+                or logits.shape[0] != rows
+                or logits.device != self._prefixes.device
+            ):
+                raise ValueError(f"MLU Beam expected {rows} logits rows on {self._prefixes.device}")
+            if backend is None:
+                candidates = select_unconstrained_candidates(
+                    logits, self._temperature, candidate_width
                 )
-            metadata = ConstraintMetadata(
-                prefixes.reshape(rows, CONSTRAINT_TABLE_MAX_DECODE_STEPS).contiguous(),
-                self._temperature,
-                step,
-                candidate_width,
-                trie_ids,
-            )
-            select = backend.select
-            if trie_ids is not None:
-                # EngineCore validates the request's selector before dispatch.
-                select = getattr(backend, "select_admitted", select)
-            candidates = select(logits, metadata)
+            else:
+                metadata = self.constraint_metadata(input_width, candidate_width)
+                select = backend.select
+                if metadata.trie_ids is not None:
+                    # EngineCore validates the request's selector before dispatch.
+                    select = getattr(backend, "select_admitted", select)
+                candidates = select(logits, metadata)
+            # Inspect the full window even for a beam with zero legal tokens.
+            invalid_rows = (logits.isnan() | logits.eq(float("inf"))).any(dim=1)
 
         active = self.active_mask.view(batch, width)[:, :input_width]
         candidate_shape = (batch, input_width, candidate_width)
@@ -180,10 +187,8 @@ class MLUBeamState:
             candidate_shape
         )
         viable = allowed & scores.isfinite()
-        # Inspect the full window even when the trie returns zero legal tokens.
         # A structurally legal -inf logprob only removes that candidate.
-        invalid_rows = (logits.isnan() | logits.eq(float("inf"))).any(dim=1).view_as(active)
-        poisoned = (invalid_rows & active).any(dim=1)
+        poisoned = (invalid_rows.view_as(active) & active).any(dim=1)
         poisoned |= (allowed & (scores.isnan() | scores.eq(float("inf")))).any(dim=(1, 2))
         count = viable.sum(dim=(1, 2), dtype=torch.int32).clamp_max(output_width)
         status = count.masked_fill(poisoned, -1)
@@ -206,6 +211,23 @@ class MLUBeamState:
         self._step += 1
         self._active_counts = counts
         return None
+
+    def constraint_metadata(self, input_width: int, candidate_width: int) -> ConstraintMetadata:
+        batch, width = self.batch_size, self.beam_width
+        rows = batch * input_width
+        prefixes = self._prefixes.view(batch, width, CONSTRAINT_TABLE_MAX_DECODE_STEPS)[
+            :, :input_width
+        ]
+        trie_ids = None
+        if self._trie_ids is not None:
+            trie_ids = self._trie_ids.view(batch, width)[:, :input_width].reshape(rows).contiguous()
+        return ConstraintMetadata(
+            prefixes.reshape(rows, CONSTRAINT_TABLE_MAX_DECODE_STEPS).contiguous(),
+            self._temperature,
+            self._step,
+            candidate_width,
+            trie_ids,
+        )
 
     def _select(
         self,

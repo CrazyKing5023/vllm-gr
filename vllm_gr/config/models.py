@@ -74,6 +74,8 @@ class DeploymentOptions:
     trie_retention_seconds: float = 60
     mlu_paged_decode: bool = False
     """Use shared paged KV for Beam Decode on a supported MLU profile."""
+    mlu_streaming_head: bool = False
+    """Project and normalize wide Catalog Beam Decode logits in vocabulary tiles."""
 
     @classmethod
     def from_mapping(cls, data: Mapping) -> DeploymentOptions:
@@ -126,6 +128,7 @@ class DeploymentOptions:
         for key in (
             "prefill_graph_enabled",
             "mlu_paged_decode",
+            "mlu_streaming_head",
             "npu_stage_lm_head",
             "prefix_calibration",
         ):

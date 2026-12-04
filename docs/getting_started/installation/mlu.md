@@ -158,6 +158,15 @@ and accumulates in FP32.
 The default recomputes the prompt per active continuation. Opt in to paged
 Decode to share the prefix across suffixes in each eager Decode stage.
 
+Set `gr.mlu_streaming_head: true` to bound the logits workspace for W32 or
+W128 Catalog Beam Decode on unquantized Qwen3 at TP=1. Eligible Decode waves
+compact the legal candidates before merging the wave results. Small waves
+use one vocabulary projection. Larger waves split the vocabulary to bound
+temporary storage and accumulate full-vocabulary normalization in FP32.
+The runner retains the native
+projection for unsupported execution shapes, processors, or temperatures.
+Prefill keeps the native head. The option defaults to `false`.
+
 ## gRPC serving
 
 Install the existing `grpc` extra in the prepared MLU environment. The extra
@@ -207,15 +216,16 @@ Stages with one live continuation also use the single-request replay.
 Stages with at most 64 tokens of prompt plus suffix use paged attention.
 Above 64 tokens, the runner keeps one packed prefix per layer
 and materializes each batch's contiguous K/V inputs into reusable staging
-for the native packed attention kernel. Staging is limited to 2,048 K/V
-tokens across the batch. With 16 query heads, 8 KV heads, and a head size
-of 128, stages from 161 through 384 tokens limit each Attention call to
-eight continuations. From 192 tokens onward, these
+for the native packed attention kernel. With 16 query heads, 8 KV heads,
+and a head size of 128, stages from 161 through 511 tokens limit each
+Attention call to eight continuations. The staging buffer retains the
+2,048-token capacity for shorter profiles and grows to hold those eight
+continuations where needed. From 192 tokens onward, these
 calls use the native Prefill query length with zeros in the prompt query
 rows and real queries in the suffix rows. The runner only uses the suffix
 outputs. This preserves the BF16 scores and ranks from native Prefill on
-the qualified MLU580 runtime. Stages above 384 tokens use the native
-single-request replay. Models with other head layouts use native replay
+the qualified MLU580 runtime. At 512 tokens and above, scoring uses the
+native single-request geometry. Models with other head layouts use native replay
 above 160 tokens.
 
 The Worker sizes the workspace from `max-model-len` and reserves it before
@@ -232,19 +242,20 @@ or more also reserves one shared query and output tile for long Attention.
 The MLU graph profiles use the native eager ModelRunner V2 with a GR-owned
 model-forward graph. Set `gr.beam_graph_enabled: true` to opt in to Decode
 graphs, and set `gr.prefill_graph_enabled: true` to add Prefill graphs. Use
-BF16, a Qwen3 architecture and `max-model-len` of at most 256. Graphs use
-paged Decode for W4, W32 and W128, or the single-request W4 private-KV path.
+BF16 and a Qwen3 architecture. With paged Decode, W32 and W128 support
+`max-model-len` up to 1024. W4 supports up to 256 with paged Decode or
+the single-request private-KV path.
 Set both graph flags to `false` for the eager profile. The graph captures
 exclude LM-head projection, candidate selection and private KV reorder.
 
 The single-request W4 path caches both suffix steps for up to four exact
 prompt lengths. The packed path caches scorer shapes and reuses fixed device
-buffers for replay. Native prefix seeding and exact native fallbacks use
-eager execution. Prefill tracks cold and cached query spans separately. If the native Prefill metadata
-layout changes, the runner uses eager Prefill for that request and reports the
-fallback. The first occurrence of a shape includes capture overhead. For
-performance comparisons, use identical prompts and keep capture warmup out of
-the measured request samples.
+buffers for replay. Wide Decode can also replay eligible native scoring
+for long requests that exceed the packed KV range. Prefill caches compatible
+variants of cold and cached query metadata. A new layout can use eager
+execution while the runner qualifies it for capture and may continue to use
+eager when its metadata is unsuitable. For performance comparisons, use
+identical prompts and keep graph capture warmup out of the timed samples.
 
 Run the standalone checks from the GR checkout in an MLU Python environment
 with Torch, torch_mlu, NumPy and the GR Python dependencies available.

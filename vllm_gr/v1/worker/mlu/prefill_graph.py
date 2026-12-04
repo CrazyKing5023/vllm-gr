@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 
-"""Capture only the model forward of native Cambricon stage-zero Prefill."""
+"""Capture model forwards with native Cambricon Prefill geometry."""
 
 from __future__ import annotations
 
@@ -22,9 +22,12 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
 _MAX_SHAPES = 4
+_MAX_NATIVE_SCORING_SHAPES = 8
 _MAX_HOST_METADATA_ITEMS = 256
+_IMMEDIATE_CAPTURE_TOKENS = 256
 
 _PrefillShape = tuple[int, int, str] | tuple[int, int, str, int, int]
+_PrefillKey = tuple[_PrefillShape, tuple]
 
 
 class _UnsupportedPrefillMetadata(ValueError):
@@ -125,22 +128,31 @@ def _host_contents(buffer: np.ndarray | torch.Tensor) -> tuple:
 class _PrefillReplay:
     graph: torch.mlu.MLUGraph
     hidden: torch.Tensor
-    signature: tuple
     bindings: _ForwardLayout
+    replays: int = 0
+
+
+@dataclass(slots=True)
+class _NativeScoringScope:
+    key: _PrefillKey
+    attention: dict
+    slots: dict
+    forward: Callable
+    positions: torch.Tensor
+    input_ids: torch.Tensor
 
 
 class MLUBeamPrefillGraph:
-    """Reuse graphs while the native attention buffers retain their addresses.
+    """Cache bounded exact-shape variants of the native Prefill forward."""
 
-    The native Runner stages inputs, updates block tables and builds attention
-    metadata on each request. Cold and cached queries have separate entries.
-    """
-
-    def __init__(self, device: torch.device) -> None:
+    def __init__(self, device: torch.device, *, native_scoring: bool = False) -> None:
         self._device = device
+        self._native_scoring = native_scoring
+        self._max_shapes = _MAX_NATIVE_SCORING_SHAPES if native_scoring else _MAX_SHAPES
         self._stream = torch.mlu.Stream(device=device)
-        self._entries: OrderedDict[_PrefillShape, _PrefillReplay] = OrderedDict()
-        self._replayed: Counter[_PrefillShape] = Counter()
+        self._entries: OrderedDict[_PrefillKey, _PrefillReplay] = OrderedDict()
+        self._pending: OrderedDict[_PrefillKey, None] = OrderedDict()
+        self._native_scope: _NativeScoringScope | None = None
         self._fallback: Counter[str] = Counter()
         self._captures = 0
         self._replays = 0
@@ -166,6 +178,22 @@ class MLUBeamPrefillGraph:
         if not isinstance(attention, dict) or not isinstance(slots, dict):
             self._fallback["attention_layout"] += 1
             return forward(**inputs)
+        input_ids = inputs.get("input_ids") if self._native_scoring else None
+        scope = self._native_scope
+        if (
+            isinstance(input_ids, torch.Tensor)
+            and scope is not None
+            and scope.attention is attention
+            and scope.slots is slots
+            and scope.forward is forward
+            and scope.positions is inputs.get("positions")
+            and scope.input_ids is input_ids
+        ):
+            # A private cold-score scope changes only the input IDs while
+            # replaying the different Beam paths for one exact native shape.
+            entry = self._entries.get(scope.key)
+            if entry is not None:
+                return self._replay(scope.key, entry)
         first = next(
             (
                 metadata
@@ -178,15 +206,16 @@ class MLUBeamPrefillGraph:
             self._fallback["attention_layout"] += 1
             return forward(**inputs)
 
-        key: _PrefillShape = first.max_seq_len, first.max_query_len, str(first.infer_mode)
+        shape: _PrefillShape = first.max_seq_len, first.max_query_len, str(first.infer_mode)
         requests = first.query_start_loc.numel() - 1
         if requests > 1:
             # Distinct atomic batch sizes and actual query extents may have
             # identical per-request maxima. Do not alias those graph entries.
-            key = (*key, requests, first.num_actual_tokens)
+            shape = (*shape, requests, first.num_actual_tokens)
         layout = _ForwardLayout(attention)
         try:
             signature = (
+                id(forward) if self._native_scoring else None,
                 tuple((name, layout.describe(value)) for name, value in inputs.items()),
                 tuple((name, layout.describe(value)) for name, value in attention.items()),
                 tuple((name, layout.describe(value)) for name, value in slots.items()),
@@ -195,9 +224,25 @@ class MLUBeamPrefillGraph:
             self._fallback["unsupported_metadata"] += 1
             return forward(**inputs)
 
+        key = shape, signature
         entry = self._entries.get(key)
         if entry is None:
-            if len(self._entries) == _MAX_SHAPES:
+            variant = any(existing_shape == shape for existing_shape, _ in self._entries)
+            if (
+                variant
+                or first.num_actual_tokens > _IMMEDIATE_CAPTURE_TOKENS
+                or first.max_seq_len > _IMMEDIATE_CAPTURE_TOKENS
+                or len(self._entries) == self._max_shapes
+            ) and key not in self._pending:
+                # A one-off layout stays eager. Repeated layouts capture in
+                # their exact native geometry and never pad live query rows.
+                self._pending[key] = None
+                if len(self._pending) > 2 * self._max_shapes:
+                    self._pending.popitem(last=False)
+                self._fallback["changed_metadata" if variant else "capture_warmup"] += 1
+                return forward(**inputs)
+            self._pending.pop(key, None)
+            if len(self._entries) == self._max_shapes:
                 torch.mlu.current_stream(self._device).synchronize()
                 self._release(next(iter(self._entries)))
                 self._evictions += 1
@@ -207,11 +252,8 @@ class MLUBeamPrefillGraph:
             graph = torch.mlu.MLUGraph()
             with preserve_pinned_memory(), torch.mlu.graph(graph, stream=self._stream):
                 hidden = forward(**inputs)
-            entry = self._entries[key] = _PrefillReplay(graph, hidden, signature, layout)
+            entry = self._entries[key] = _PrefillReplay(graph, hidden, layout)
             self._captures += 1
-        elif entry.signature != signature:
-            self._fallback["changed_metadata"] += 1
-            return forward(**inputs)
         elif any(
             _host_contents(buffer) != values for buffer, values in entry.bindings.host_buffers
         ):
@@ -225,28 +267,44 @@ class MLUBeamPrefillGraph:
             ):
                 captured.copy_(current)
 
+        if isinstance(input_ids, torch.Tensor) and isinstance(
+            positions := inputs.get("positions"), torch.Tensor
+        ):
+            self._native_scope = _NativeScoringScope(
+                key, attention, slots, forward, positions, input_ids
+            )
+        return self._replay(key, entry)
+
+    def _replay(self, key: _PrefillKey, entry: _PrefillReplay) -> torch.Tensor:
         self._entries.move_to_end(key)
         entry.graph.replay()
-        self._replayed[key] += 1
+        entry.replays += 1
         self._replays += 1
         return entry.hidden
 
     def status(self) -> dict:
+        replayed: Counter[_PrefillShape] = Counter()
+        variants: Counter[_PrefillShape] = Counter()
+        for (shape, _), entry in self._entries.items():
+            variants[shape] += 1
+            replayed[shape] += entry.replays
         return {
-            "captured": [list(key) for key in self._entries],
-            "replayed": {":".join(map(str, shape)): n for shape, n in self._replayed.items()},
+            "captured": [list(shape) for shape in replayed],
+            "replayed": {":".join(map(str, shape)): n for shape, n in replayed.items()},
+            "variants": {":".join(map(str, shape)): n for shape, n in variants.items()},
             "captures": self._captures,
             "replays": self._replays,
             "evictions": self._evictions,
             "fallback": dict(self._fallback),
         }
 
-    def _release(self, key: _PrefillShape) -> None:
+    def _release(self, key: _PrefillKey) -> None:
         entry = self._entries.pop(key)
         entry.graph.reset()
-        self._replayed.pop(key, None)
 
     def close(self) -> None:
+        self._native_scope = None
+        self._pending.clear()
         if self._entries:
             torch.mlu.current_stream(self._device).synchronize()
         for key in tuple(self._entries):

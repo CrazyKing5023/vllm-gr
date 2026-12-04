@@ -173,6 +173,7 @@ can use either ModelRunner on CUDA within the supported scope. The names
 | `gr.result_width` | Number of sequences to return, up to the final retained width. The default (`null`) uses the final retained width. |
 | `gr.worker_decision` | `true` enables worker-side Beam selection. `null` uses the platform default. |
 | `gr.mlu_paged_decode` | Opt in to [paged Beam Decode on MLU](../getting_started/installation/mlu.md#paged-beam-decode) for BF16 Qwen3 profiles with maximum W of 4, 32, or 128. Defaults to `false`. |
+| `gr.mlu_streaming_head` | Opt in to [tiled LM-head scoring on MLU](../getting_started/installation/mlu.md#wide-eager-beam-scoring) for unquantized Qwen3 Catalog Beam Decode with TP=1 and W32 or W128. Defaults to `false`. |
 | `gr.enable_radix_topk` | `true` opts into Radix Top-K for fixed-width CUDA Beam Decode. Defaults to `false`. |
 | `gr.max_decode_steps` | Generation capacity, excluding begin and end markers. It must cover the width lists and defaults to 3. |
 

@@ -40,10 +40,12 @@ if TYPE_CHECKING:
     from vllm_gr.platforms.admission import BeamLimits
     from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest
 
-_SUPPORTED_BEAM_WIDTHS = (1, 4, 32, 128)
-_PAGED_BEAM_WIDTHS = (4, 32, 128)
+_WIDE_BEAM_WIDTHS = (32, 128)
+_PAGED_BEAM_WIDTHS = (4, *_WIDE_BEAM_WIDTHS)
+_SUPPORTED_BEAM_WIDTHS = (1, *_PAGED_BEAM_WIDTHS)
 _GRAPH_BEAM_WIDTH = 4
 _GRAPH_MAX_MODEL_LEN = 256
+_WIDE_GRAPH_MAX_MODEL_LEN = 1024
 
 
 class MLUGRPlatform(GRPlatform, MLUPlatform):
@@ -93,6 +95,7 @@ class MLUGRPlatform(GRPlatform, MLUPlatform):
             width is None
             and gr.attention_backend is not GRAttentionBackend.CUSTOM
             and table is None
+            and not deployment.mlu_streaming_head
         ):
             return
         if width is None or width not in _SUPPORTED_BEAM_WIDTHS:
@@ -121,6 +124,17 @@ class MLUGRPlatform(GRPlatform, MLUPlatform):
         parallel = getattr(config, "parallel_config", None)
         tp = getattr(parallel, "tensor_parallel_size", 1)
         quantization = getattr(config.model_config, "quantization", None)
+        if deployment.mlu_streaming_head and (
+            unconstrained
+            or width not in _WIDE_BEAM_WIDTHS
+            or tp != 1
+            or quantization is not None
+            or config.model_config.hf_config.model_type != "qwen3"
+        ):
+            raise ValueError(
+                "gr.mlu_streaming_head requires an unquantized Qwen3 Catalog Beam "
+                "profile with TP=1 and W=32 or W=128"
+            )
         if (tp > 1 or quantization is not None) and (
             tp not in (1, 2)
             or (tp > 1 and quantization is not None)
@@ -152,15 +166,20 @@ class MLUGRPlatform(GRPlatform, MLUPlatform):
         graph_attention = deployment.mlu_paged_decode or (
             width == _GRAPH_BEAM_WIDTH and max_batch_size == 1
         )
+        graph_max_model_len = (
+            _WIDE_GRAPH_MAX_MODEL_LEN
+            if width in _WIDE_BEAM_WIDTHS and deployment.mlu_paged_decode
+            else _GRAPH_MAX_MODEL_LEN
+        )
         if gr.beam_graph_enabled and (
             not graph_attention
-            or config.model_config.max_model_len > _GRAPH_MAX_MODEL_LEN
+            or config.model_config.max_model_len > graph_max_model_len
             or config.model_config.hf_config.model_type != "qwen3"
         ):
             raise ValueError(
                 f"MLU GR graphs require paged Decode or W={_GRAPH_BEAM_WIDTH}, B=1 "
                 "on a Qwen3 profile "
-                f"and max-model-len <= {_GRAPH_MAX_MODEL_LEN}"
+                f"and max-model-len <= {graph_max_model_len}"
             )
         if (
             not config.use_v2_model_runner

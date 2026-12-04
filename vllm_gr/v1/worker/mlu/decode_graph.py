@@ -20,6 +20,8 @@ from vllm_gr.v1.attention.backends.beam_attn_mlu import (
     _RaggedPackedSuffixContext,
 )
 
+from .prefill_graph import MLUBeamPrefillGraph
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Hashable
 
@@ -99,6 +101,8 @@ class MLUBeamDecodeGraph:
         self._capture_stream = torch.mlu.Stream(device=device)
         self._entries: OrderedDict[int, dict[int, _DecodeReplay]] = OrderedDict()
         self._scoring: OrderedDict[tuple, _ScoringReplay] = OrderedDict()
+        self._pending_scoring: OrderedDict[tuple, Hashable] = OrderedDict()
+        self._native_scoring: MLUBeamPrefillGraph | None = None
         self._replayed: Counter[tuple[int, int]] = Counter()
         self._fallback: Counter[str] = Counter()
         self._scoring_captures = 0
@@ -165,12 +169,14 @@ class MLUBeamDecodeGraph:
         forward: Callable[..., torch.Tensor],
         input_ids: torch.Tensor,
         positions: torch.Tensor,
+        *,
+        generation: Hashable | None = None,
     ) -> torch.Tensor:
         """Capture the suffix model forward after eager native prefix seeding.
 
         The caller enters the packed or paged suffix context on every call so
-        mutable pool offsets and masks are updated. Native fallback scoring
-        does not have this fixed-address contract and stays eager.
+        mutable pool offsets and masks are updated. Once the cache fills,
+        a new variant must recur in another request before evicting a graph.
         """
         frame = _ACTIVE_DECODE.get()
         if (
@@ -194,6 +200,17 @@ class MLUBeamDecodeGraph:
         )
         entry = self._scoring.get(signature)
         if entry is None:
+            if (
+                len(self._scoring) == _MAX_SCORING_SHAPES
+                and generation is not None
+                and self._pending_scoring.get(signature, generation) == generation
+            ):
+                self._pending_scoring[signature] = generation
+                if len(self._pending_scoring) > 2 * _MAX_SCORING_SHAPES:
+                    self._pending_scoring.popitem(last=False)
+                self._fallback["scoring_variant_warmup"] += 1
+                return forward(input_ids=input_ids, positions=positions)
+            self._pending_scoring.pop(signature, None)
             if len(self._scoring) == _MAX_SCORING_SHAPES:
                 torch.mlu.current_stream(self._device).synchronize()
                 _, victim = self._scoring.popitem(last=False)
@@ -219,6 +236,19 @@ class MLUBeamDecodeGraph:
         self._scoring_replays += 1
         return entry.hidden
 
+    def run_native_scoring(
+        self,
+        forward: Callable[..., torch.Tensor],
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> torch.Tensor:
+        """Capture one exact native score forward with the caller's scratch KV."""
+        if _ACTIVE_DECODE.get() is not None:
+            return forward(input_ids=input_ids, positions=positions)
+        if self._native_scoring is None:
+            self._native_scoring = MLUBeamPrefillGraph(self._device, native_scoring=True)
+        return self._native_scoring._run(forward, {"input_ids": input_ids, "positions": positions})
+
     def status(self) -> dict:
         return {
             "captured": {
@@ -235,6 +265,9 @@ class MLUBeamDecodeGraph:
                 "captures": self._scoring_captures,
                 "replays": self._scoring_replays,
             },
+            "native_scoring": (
+                self._native_scoring.status() if self._native_scoring is not None else {}
+            ),
         }
 
     def _release(self, prompt_length: int) -> None:
@@ -245,6 +278,9 @@ class MLUBeamDecodeGraph:
             self._replayed.pop((prompt_length, suffix), None)
 
     def close(self) -> None:
+        self._pending_scoring.clear()
+        if self._native_scoring is not None:
+            self._native_scoring.close()
         if self._entries or self._scoring:
             torch.mlu.current_stream(self._device).synchronize()
         for length in tuple(self._entries):

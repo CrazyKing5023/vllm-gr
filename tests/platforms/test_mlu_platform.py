@@ -92,6 +92,7 @@ class PlatformTest(TestCase):
             model_config=SimpleNamespace(
                 enforce_eager=True,
                 dtype="torch.bfloat16",
+                max_model_len=256,
                 hf_config=SimpleNamespace(model_type="qwen3"),
             ),
             cache_config=SimpleNamespace(cache_dtype="auto"),
@@ -111,6 +112,7 @@ class PlatformTest(TestCase):
                         result_width=1,
                         prefill_graph_enabled=False,
                         mlu_paged_decode=False,
+                        mlu_streaming_head=False,
                         head_slice=0,
                     )
                     from_config.return_value = SimpleNamespace(
@@ -190,6 +192,7 @@ class PlatformTest(TestCase):
             model_config=SimpleNamespace(
                 enforce_eager=True,
                 dtype="torch.bfloat16",
+                max_model_len=256,
                 hf_config=SimpleNamespace(model_type="qwen3"),
             ),
             cache_config=SimpleNamespace(cache_dtype="auto"),
@@ -202,6 +205,7 @@ class PlatformTest(TestCase):
             result_width=4,
             prefill_graph_enabled=False,
             mlu_paged_decode=True,
+            mlu_streaming_head=False,
             head_slice=0,
         )
         gr = SimpleNamespace(
@@ -267,10 +271,16 @@ class PlatformTest(TestCase):
                 self.assertRaisesRegex(ValueError, "Prefill graphs require GR Decode graphs"),
             ):
                 service.check_and_update_gr_config(config)
+            with (
+                patch.object(deployment, "mlu_streaming_head", True),
+                self.assertRaisesRegex(ValueError, "mlu_streaming_head requires"),
+            ):
+                service.check_and_update_gr_config(config)
             for width in (32, 128):
                 with (
                     self.subTest(width=width),
                     patch.object(gr, "beam_max_width", width),
+                    patch.object(deployment, "mlu_streaming_head", True),
                     patch.object(table, "max_top_k", width),
                     patch.object(scheduler, "max_num_batched_tokens", 4 * width),
                     patch.object(request.beam_params, "beam_width", width),
@@ -278,6 +288,14 @@ class PlatformTest(TestCase):
                 ):
                     service.check_and_update_gr_config(config)
                     self.assertEqual(service.get_beam_limits(config).max_decode_rows, 4 * width)
+                    with (
+                        patch.object(gr, "beam_graph_enabled", True),
+                        patch.object(config.model_config, "max_model_len", 1024),
+                    ):
+                        service.check_and_update_gr_config(config)
+                        config.model_config.max_model_len = 1025
+                        with self.assertRaisesRegex(ValueError, "max-model-len <= 1024"):
+                            service.check_and_update_gr_config(config)
                     for size in (2, 4):
                         request.items = tuple(SimpleNamespace(trie_id=0) for _ in range(size))
                         service.validate_gr_request(config, request)
@@ -321,6 +339,7 @@ class PlatformTest(TestCase):
                 result_width=None,
                 prefill_graph_enabled=False,
                 mlu_paged_decode=False,
+                mlu_streaming_head=False,
                 head_slice=0,
             ),
             beam_max_decode_steps=3,
@@ -552,6 +571,7 @@ class ModelRunnerTest(TestCase):
             vocab_size=32,
             dtype=torch.bfloat16,
             model=fail_model,
+            _gr_decode_graph=None,
         )
         with (
             patch.object(native_decode, "build_attn_metadata") as build,
@@ -576,7 +596,7 @@ class ModelRunnerTest(TestCase):
 
         replay = object.__new__(native_decode.MLUWidePagedBeamDecode)
         with patch.object(native_decode.MLUNativeBeamDecode, "score", autospec=True) as native:
-            for heads, prompt_length, rows in ((16, 17, 1), (16, 383, 32), (32, 159, 32)):
+            for heads, prompt_length, rows in ((16, 17, 1), (16, 510, 32), (32, 159, 32)):
                 replay._packed_score_limit = native_decode._packed_score_limit(heads, 8, 128)
                 prompt = torch.empty(prompt_length, dtype=torch.int32)
                 prefixes = torch.empty((rows, 2), dtype=torch.int32)

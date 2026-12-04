@@ -23,6 +23,7 @@ from vllm_gr.config.models import (
     ConstraintMode,
     configured_constraint_mode,
 )
+from vllm_gr.constraints.mlu_backend import MLUConstraintBackend
 from vllm_gr.constraints.versioned_table import current_backend
 from vllm_gr.platforms import fence_attention_selection_cache
 from vllm_gr.v1.attention.backends.beam_attn_mlu import MLUPagedBeamKVPool
@@ -61,6 +62,12 @@ from .native_decode import (
     uses_native_decode,
 )
 from .prefill_graph import MLUBeamPrefillGraph
+from .streaming_head import (
+    VOCAB_TILE_ELEMENTS,
+    CompactBeamScores,
+    MLUConstrainedProjection,
+    eligible_streaming_head,
+)
 
 if TYPE_CHECKING:
     from torch import nn
@@ -76,7 +83,7 @@ class _BeamOwner:
     prompt_blocks: tuple[torch.Tensor, ...]
     protocol_version: int
     native_prompts: tuple[torch.Tensor, ...] = ()
-    logits: torch.Tensor | None = None
+    logits: torch.Tensor | CompactBeamScores | None = None
     terminal: bool = False
 
 
@@ -90,6 +97,10 @@ class MLUGRModelRunner(MLUModelRunner):
     _gr_prefill_graph: MLUBeamPrefillGraph | None = None
     _gr_owner: _BeamOwner | None = None
     _last_gr_retirement: GRRetireMetadata | None = None
+    _gr_streaming_head_stages = 0
+    _gr_streaming_head_projected_rows = 0
+    _gr_streaming_head_fallbacks = 0
+    _gr_streaming_head_max_tile_columns = 0
     _load_with_constraints = make_load_model_with_constraint_backend(
         MLUModelRunner.load_model,
         max_batch=None,
@@ -327,25 +338,75 @@ class MLUGRModelRunner(MLUModelRunner):
             return pool.score(self, owner.native_prompts[0], owner.state.active_prefixes, 1)
         return self.model.compute_logits(native.hidden_states[indices]).contiguous()
 
-    def _decode_logits(self, owner: _BeamOwner) -> torch.Tensor:
+    def _streaming_projection(self, owner: _BeamOwner) -> MLUConstrainedProjection | None:
+        config = getattr(self, "_gr_loaded_config", None)
+        stage, state = owner.last_stage, owner.state
+        if (
+            config is None
+            or not config.deployment.mlu_streaming_head
+            or state.beam_width not in (32, 128)
+            or stage.beam_params.temperature not in (0.0, 1.0)
+        ):
+            return None
+        execution = BeamBatchExecutionView.from_stage_metadata(stage)
+        if execution.input_width != state.beam_width:
+            return None
+        backend = current_backend(getattr(self, "constraint_backend", None))
+        if not isinstance(backend, MLUConstraintBackend):
+            return None
+        weight = eligible_streaming_head(self)
+        if weight is None or weight.shape[0] != backend.info.table_metadata.vocab_size:
+            return None
+        metadata = state.constraint_metadata(execution.input_width, execution.candidate_top_k)
+        ids, mask = backend.projection_candidates(metadata)
+        return MLUConstrainedProjection(
+            weight, ids, mask, width=state.beam_width, top_k=execution.candidate_top_k
+        )
+
+    def _decode_logits(self, owner: _BeamOwner) -> torch.Tensor | CompactBeamScores:
         stage, state = owner.last_stage, owner.state
         if stage.kind is not GRStageKind.DECODE or stage.decode_step is None:
             raise RuntimeError("MLU GR Decode requires initialized attention and a Decode frame")
         pool = self._gr_attention_execution
+        scorer = (
+            self._streaming_projection(owner)
+            if isinstance(pool, (MLUWidePagedBeamDecode, MLUBatchedNativeBeamDecode))
+            else None
+        )
         if isinstance(pool, MLUBatchedNativeBeamDecode):
-            return pool.score_batch(
+            logits = pool.score_batch(
                 self,
                 owner.native_prompts,
                 state.batch_prefixes,
                 state.active_mask,
                 state.active_counts,
+                scorer=scorer,
             )
-        if isinstance(pool, MLUNativeBeamDecode):
+        elif isinstance(pool, MLUNativeBeamDecode):
             if not owner.native_prompts:
                 raise RuntimeError("MLU native Beam Decode requires the admitted prompt")
-            return pool.score(
-                self, owner.native_prompts[0], state.active_prefixes, state.beam_width
-            )
+            prompt = owner.native_prompts[0]
+            prefixes = state.active_prefixes
+            if not isinstance(pool, MLUWidePagedBeamDecode):
+                return pool.score(self, prompt, prefixes, state.beam_width)
+            logits = pool.score(self, prompt, prefixes, state.beam_width, scorer=scorer)
+        else:
+            return self._decode_pooled_logits(owner)
+        if scorer is not None:
+            if isinstance(logits, CompactBeamScores):
+                self._gr_streaming_head_stages += 1
+                self._gr_streaming_head_projected_rows += scorer.projected_rows
+                self._gr_streaming_head_max_tile_columns = max(
+                    self._gr_streaming_head_max_tile_columns, scorer.max_tile_columns
+                )
+            else:
+                self._gr_streaming_head_fallbacks += 1
+        return logits
+
+    def _decode_pooled_logits(self, owner: _BeamOwner) -> torch.Tensor:
+        stage, state = owner.last_stage, owner.state
+        pool = self._gr_attention_execution
+        assert stage.decode_step is not None
         if stage.decode_step == 0 and isinstance(pool, MLUPagedBeamKVPool):
             # Pack the current owner's prompt before graph capture or replay.
             pool.prepare_prompt(owner.prompt_blocks[0], stage.num_prompt_tokens)
@@ -506,6 +567,15 @@ class MLUGRModelRunner(MLUModelRunner):
         if self._gr_prefill_graph is not None:
             status["prefill"] = self._gr_prefill_graph.status()
         return status
+
+    def gr_streaming_head_status(self) -> dict[str, int]:
+        return {
+            "stages": self._gr_streaming_head_stages,
+            "projected_rows": self._gr_streaming_head_projected_rows,
+            "fallbacks": self._gr_streaming_head_fallbacks,
+            "tile_budget_elements": VOCAB_TILE_ELEMENTS,
+            "max_tile_columns": self._gr_streaming_head_max_tile_columns,
+        }
 
     def shutdown(self) -> None:
         self._gr_ready = False
