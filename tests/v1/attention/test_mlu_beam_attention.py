@@ -158,6 +158,32 @@ class TestMLUBeamAttention(unittest.TestCase):
                     prompt_length % page_size == page_size - 1,
                 )
 
+    @torch.inference_mode()
+    def test_parent_kv_gathers_a_batch_with_only_partial_pages(self) -> None:
+        from vllm_gr.v1.worker.mlu.parent_kv import MLUParentKVPool
+
+        device = torch.device("mlu")
+        lengths, block_order, width = (1, 15, 4, 9), (3, 1, 0, 2), 4
+        key = torch.arange(4 * 16, device=device, dtype=torch.float32).to(torch.bfloat16)
+        key = key.view(4, 1, 16, 1).expand(-1, -1, -1, 8).contiguous()
+        blocks = tuple(
+            torch.tensor([index], dtype=torch.int32, device=device) for index in block_order
+        )
+        with patch(
+            "vllm_gr.v1.worker.mlu.parent_kv._native_prefix_caches",
+            return_value={"layer": (key, -key)},
+        ):
+            pool = MLUParentKVPool({}, (4,), width=width, max_model_len=17)
+        session = pool.begin(blocks, lengths)
+        for layout, block, length in zip(
+            session.geometry.requests, block_order, lengths, strict=True
+        ):
+            expected = key[block : block + 1, :, :length].expand(width, -1, -1, -1)
+            keys = session.pages[0, 0, layout.private, :, :length]
+            values = session.pages[0, 1, layout.private, :, :length]
+            self.assertTrue(torch.equal(keys, expected))
+            self.assertTrue(torch.equal(values, -expected))
+
     def test_short_wide_batch_preserves_native_dense_geometry(self) -> None:
         from vllm_gr.v1.worker.mlu.native_decode import MLUBatchedNativeBeamDecode
 

@@ -358,7 +358,11 @@ class MLUGRModelRunner(MLUModelRunner):
             )
             indices = indices.index_select(0, order)
         self.postprocess_num_computed_tokens(batch)
-        if isinstance(pool, MLUBatchedNativeBeamDecode):
+        if isinstance(pool, MLUBatchedNativeBeamDecode) and not (
+            owner.state.beam_width == 128
+            and self._parent_kv_admits(owner)
+            and all(request.num_computed_tokens == 0 for request in scheduled.scheduled_new_reqs)
+        ):
             # Native Prefill can choose a different BF16 kernel for ragged
             # batches and cache hits. Calibrate root scores in each prompt's
             # cold geometry after recording the native cache progress.
@@ -445,29 +449,33 @@ class MLUGRModelRunner(MLUModelRunner):
                 self._gr_streaming_head_fallbacks += 1
         return logits
 
+    def _parent_kv_admits(self, owner: _BeamOwner) -> bool:
+        pool = self._gr_parent_kv
+        if pool is None or not pool.supports_batch(owner.state.batch_size):
+            return False
+        stage, width = owner.last_stage, owner.state.beam_width
+        params = stage.beam_params
+        fixed_widths = (width,) * CONSTRAINT_TABLE_MAX_DECODE_STEPS
+        max_prompt_length = self.model_config.max_model_len - (
+            CONSTRAINT_TABLE_MAX_DECODE_STEPS - 1
+        )
+        return (
+            all(0 < length <= max_prompt_length for length in stage.num_prompt_tokens_by_request)
+            and params.max_tokens == CONSTRAINT_TABLE_MAX_DECODE_STEPS
+            and params.dynamic_beam_widths in (None, fixed_widths)
+            and params.per_parent_beam_widths in (None, fixed_widths)
+            and params.candidate_width in (None, width)
+        )
+
     def _decode_parent_kv(self, owner: _BeamOwner, depth: int) -> torch.Tensor | None:
         stage, state = owner.last_stage, owner.state
         pool = self._gr_parent_kv
         assert pool is not None
         session, owner.parent_kv = owner.parent_kv, None
         if depth == 1:
-            params = stage.beam_params
-            width = state.beam_width
-            lengths = stage.num_prompt_tokens_by_request
-            fixed_widths = (width,) * CONSTRAINT_TABLE_MAX_DECODE_STEPS
-            max_prompt_length = self.model_config.max_model_len - (
-                CONSTRAINT_TABLE_MAX_DECODE_STEPS - 1
-            )
-            if (
-                not pool.supports_batch(state.batch_size)
-                or any(not 0 < length <= max_prompt_length for length in lengths)
-                or params.max_tokens != CONSTRAINT_TABLE_MAX_DECODE_STEPS
-                or params.dynamic_beam_widths not in (None, fixed_widths)
-                or params.per_parent_beam_widths not in (None, fixed_widths)
-                or params.candidate_width not in (None, width)
-            ):
+            if not self._parent_kv_admits(owner):
                 return None
-            session = pool.begin(owner.prompt_blocks, lengths)
+            session = pool.begin(owner.prompt_blocks, stage.num_prompt_tokens_by_request)
         elif depth != CONSTRAINT_TABLE_MAX_DECODE_STEPS - 1 or session is None:
             return None
 

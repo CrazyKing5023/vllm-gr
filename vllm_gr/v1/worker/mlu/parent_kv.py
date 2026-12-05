@@ -42,6 +42,12 @@ _REFERENCE_PROMPT_LENGTH = 1024
 _DECODE_STEPS = CONSTRAINT_TABLE_MAX_DECODE_STEPS - 1
 
 
+def _join_block_ids(chunks: list[torch.Tensor]) -> torch.Tensor | None:
+    if not chunks:
+        return None
+    return (chunks[0] if len(chunks) == 1 else torch.cat(chunks)).long()
+
+
 def parent_kv_batch_sizes(
     gr: GRConfig, config: VllmConfig, block_size: int | None, device: torch.device
 ) -> tuple[int, ...]:
@@ -301,19 +307,32 @@ class MLUParentKVPool:
         scratch_shape = (*first_pool.shape[:2], len(lengths) * self._width, *first_pool.shape[3:])
         scratch_size = first_pool.numel() * len(lengths)
         gathered = self._gather[:scratch_size].view(scratch_shape)
+        full_blocks = []
+        tail_blocks = []
+        tail_layouts = []
         for layout, block_ids in zip(geometry.requests, prompt_blocks, strict=True):
             if block_ids.numel() != layout.prompt_blocks:
                 raise RuntimeError("MLU parent KV Decode needs every native Prefill page")
-            # A full prompt page is immutable and shared across the request.
-            # Each Beam owns its partial page so either Decode step can append.
-            source_ids = block_ids.long()
-            for name, kv in self._native_kv.items():
-                layer = pages[self._layer_indices[name]]
-                for source, destination in zip(kv, layer.unbind(0), strict=True):
-                    target = destination[layout.shared]
-                    if target.shape[0]:
-                        torch.index_select(source, 0, source_ids[: target.shape[0]], out=target)
-                    if layout.tail_tokens:
-                        tail = source.index_select(0, source_ids[-1:])[:, :, : layout.tail_tokens]
+            full_count = layout.shared.stop - layout.shared.start
+            if full_count:
+                full_blocks.append(block_ids[:full_count])
+            if layout.tail_tokens:
+                tail_blocks.append(block_ids[-1:])
+                tail_layouts.append(layout)
+
+        # Geometry stores complete pages contiguously in request order.
+        shared_ids = _join_block_ids(full_blocks)
+        tail_ids = _join_block_ids(tail_blocks)
+        shared_count = geometry.requests[-1].shared.stop
+        for name, kv in self._native_kv.items():
+            layer = pages[self._layer_indices[name]]
+            for source, destination in zip(kv, layer.unbind(0), strict=True):
+                if shared_ids is not None:
+                    torch.index_select(source, 0, shared_ids, out=destination[:shared_count])
+                if tail_ids is not None:
+                    tail_pages = source.index_select(0, tail_ids)
+                    # Each Beam retains a writable copy for its two Decode steps.
+                    for index, layout in enumerate(tail_layouts):
+                        tail = tail_pages[index : index + 1, :, : layout.tail_tokens]
                         destination[layout.private, :, : layout.tail_tokens].copy_(tail)
         return MLUParentKVSession(geometry, self._layer_indices, pages, gathered, self._width)
