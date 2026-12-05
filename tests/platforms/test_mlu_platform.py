@@ -633,7 +633,10 @@ class ModelRunnerTest(TestCase):
         from vllm_gr.v1.worker.mlu.model_runner import MLUGRModelRunner
 
         runner = object.__new__(MLUGRModelRunner)
-        runner._gr_owner = SimpleNamespace(last_stage=SimpleNamespace(request_ids=("gr",)))
+        runner._gr_owner = SimpleNamespace(
+            last_stage=SimpleNamespace(request_ids=("gr",)),
+            state=SimpleNamespace(beam_width=4),
+        )
         runner.model = SimpleNamespace(compute_logits=lambda hidden: hidden + 1)
         prefill = np.array([11, 27], dtype=np.int64)
         request = SimpleNamespace(prefill_token_ids=prefill)
@@ -666,7 +669,10 @@ class ModelRunnerTest(TestCase):
 
         runner = object.__new__(MLUGRModelRunner)
         request_ids = ("first", "second", "third", "fourth")
-        runner._gr_owner = SimpleNamespace(last_stage=SimpleNamespace(request_ids=request_ids))
+        runner._gr_owner = SimpleNamespace(
+            last_stage=SimpleNamespace(request_ids=request_ids),
+            state=SimpleNamespace(beam_width=4),
+        )
         runner.model = SimpleNamespace(compute_logits=lambda hidden: hidden + 1)
         scheduled = SimpleNamespace(
             scheduled_new_reqs=[
@@ -691,6 +697,214 @@ class ModelRunnerTest(TestCase):
             )
             postprocess.assert_called_once_with(native)
         self.assertIsNone(runner.execute_model_state)
+
+    def test_gr_prefill_projects_native_final_row_for_cached_b1(self) -> None:
+        import torch
+
+        from vllm_gr.v1.worker.mlu.model_runner import MLUGRModelRunner
+        from vllm_gr.v1.worker.mlu.native_decode import MLUNativeBeamDecode
+
+        runner = object.__new__(MLUGRModelRunner)
+        prompt = torch.arange(18, dtype=torch.int32)
+        prefixes = torch.empty((1, 0), dtype=torch.int32)
+        runner._gr_owner = SimpleNamespace(
+            last_stage=SimpleNamespace(request_ids=("cached",)),
+            state=SimpleNamespace(beam_width=128, active_prefixes=prefixes),
+            native_prompts=(prompt,),
+        )
+        runner.model = SimpleNamespace(compute_logits=lambda hidden: hidden + 1)
+        runner._parent_kv_admits = Mock(return_value=True)
+        pool = Mock(spec=MLUNativeBeamDecode)
+        pool.score.return_value = torch.tensor([[8, 9]])
+        runner._gr_attention_execution = pool
+        scheduled = SimpleNamespace(
+            scheduled_new_reqs=[
+                SimpleNamespace(
+                    req_id="cached", prefill_token_ids=prompt.tolist(), num_computed_tokens=16
+                )
+            ]
+        )
+        batch = SimpleNamespace(req_ids=["cached"], logits_indices=torch.tensor([1]))
+
+        def native_prefill(worker, _output):
+            worker.execute_model_state = SimpleNamespace(
+                input_batch=batch, hidden_states=torch.tensor([[0, 1], [2, 3]])
+            )
+
+        with patch.object(runner, "postprocess_num_computed_tokens") as postprocess:
+            torch.testing.assert_close(
+                runner._prefill_logits(scheduled, native_prefill), torch.tensor([[3, 4]])
+            )
+            postprocess.assert_called_once_with(batch)
+        pool.score.assert_not_called()
+        self.assertIsNone(runner.execute_model_state)
+
+        runner._parent_kv_admits.return_value = False
+        with patch.object(runner, "postprocess_num_computed_tokens"):
+            torch.testing.assert_close(
+                runner._prefill_logits(scheduled, native_prefill), pool.score.return_value
+            )
+        pool.score.assert_called_once_with(runner, prompt, prefixes, 1)
+
+    def test_gr_prefill_projects_cached_batch_in_caller_order(self) -> None:
+        import torch
+
+        from vllm_gr.v1.worker.mlu.model_runner import MLUGRModelRunner
+        from vllm_gr.v1.worker.mlu.native_decode import MLUBatchedNativeBeamDecode
+
+        request_ids = ("first", "second", "third", "fourth")
+        prompt_lengths = (17, 33, 19, 21)
+        for cached, native_indices, expected_rows in (
+            ((16, 32, 16, 16), (0, 5, 6, 9), (6, 0, 9, 5)),
+            ((0, 32, 16, 0), (0, 21, 38, 41), (38, 0, 41, 21)),
+        ):
+            with self.subTest(cached=cached):
+                runner = object.__new__(MLUGRModelRunner)
+                prompts = tuple(
+                    torch.full((length,), i, dtype=torch.int32)
+                    for i, length in enumerate(prompt_lengths)
+                )
+                runner._gr_owner = SimpleNamespace(
+                    last_stage=SimpleNamespace(request_ids=request_ids),
+                    native_prompts=prompts,
+                    state=SimpleNamespace(
+                        beam_width=128,
+                        batch_prefixes=torch.empty((4, 1, 0), dtype=torch.int32),
+                    ),
+                )
+                runner.model = SimpleNamespace(
+                    compute_logits=Mock(side_effect=lambda rows: rows + 1)
+                )
+                runner._parent_kv_admits = Mock(return_value=True)
+                pool = Mock(spec=MLUBatchedNativeBeamDecode)
+                pool.score.side_effect = lambda _runner, prompt, *_: prompt[-1:].expand(1, 2)
+                runner._gr_attention_execution = pool
+                scheduled = SimpleNamespace(
+                    scheduled_new_reqs=[
+                        SimpleNamespace(
+                            req_id=request_id,
+                            prefill_token_ids=prompt.tolist(),
+                            num_computed_tokens=count,
+                        )
+                        for request_id, prompt, count in zip(
+                            request_ids, prompts, cached, strict=True
+                        )
+                    ]
+                )
+                native_batch = SimpleNamespace(
+                    req_ids=["second", "fourth", "first", "third"],
+                    logits_indices=torch.tensor(native_indices),
+                )
+                hidden = torch.arange(2 * (native_indices[-1] + 1)).view(-1, 2)
+
+                def native_prefill(worker, output):
+                    self.assertIs(worker, runner)
+                    self.assertIs(output, scheduled)
+                    worker.execute_model_state = SimpleNamespace(
+                        input_batch=native_batch, hidden_states=hidden
+                    )
+
+                with patch.object(runner, "postprocess_num_computed_tokens") as postprocess:
+                    torch.testing.assert_close(
+                        runner._prefill_logits(scheduled, native_prefill),
+                        hidden[list(expected_rows)] + 1,
+                    )
+                    postprocess.assert_called_once_with(native_batch)
+                pool.score.assert_not_called()
+                self.assertIsNone(runner.execute_model_state)
+
+                runner._gr_owner.state.beam_width = 32
+                runner.model.compute_logits.reset_mock()
+                with patch.object(runner, "postprocess_num_computed_tokens"):
+                    torch.testing.assert_close(
+                        runner._prefill_logits(scheduled, native_prefill),
+                        torch.arange(4, dtype=torch.int32)[:, None].expand(4, 2),
+                    )
+                self.assertEqual(pool.score.call_count, 4)
+                runner.model.compute_logits.assert_not_called()
+
+    def test_cached_parent_kv_rebinds_only_changed_prompt_pages(self) -> None:
+        import torch
+
+        from vllm_gr.v1.worker.mlu import model_runner
+
+        lengths = (17, 16, 33, 8)
+        initial_pages = ((11, 12), (21,), (31, 32, 33), (41,))
+        for changed in (False, True):
+            with self.subTest(changed=changed):
+                runner = object.__new__(model_runner.MLUGRModelRunner)
+                runner.device = torch.device("cpu")
+                runner.vllm_config = SimpleNamespace(
+                    cache_config=SimpleNamespace(enable_prefix_caching=True)
+                )
+                runner.kv_cache_config = SimpleNamespace(
+                    kv_cache_groups=[SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=16))]
+                )
+                runner.model = Mock(
+                    side_effect=lambda *, input_ids, positions: input_ids + positions
+                )
+                runner.model.compute_logits.side_effect = lambda hidden: hidden
+                runner._parent_kv_admits = Mock(return_value=True)
+                session = Mock(spec=model_runner.MLUGroupedParentKVSession)
+                session.positions.side_effect = lambda depth: torch.full((4,), depth)
+                events = []
+
+                def decode_context(depth, _parents, _active):
+                    events.append(depth)
+                    return nullcontext()
+
+                session.decode.side_effect = decode_context
+                session.bind_prefix_blocks.side_effect = lambda _blocks: events.append("rebind")
+                pool = Mock()
+                pool.begin.return_value = session
+                runner._gr_parent_kv = pool
+                stage = SimpleNamespace(
+                    num_prompt_tokens_by_request=lengths,
+                    kv_blocks=tuple((*row, 90) for row in initial_pages),
+                )
+                owner = SimpleNamespace(
+                    last_stage=stage,
+                    state=SimpleNamespace(
+                        input_ids=torch.arange(4),
+                        parent_ids=torch.zeros(4, dtype=torch.int32),
+                        active_mask=torch.ones(4, dtype=torch.bool),
+                        active_counts=(1,) * 4,
+                    ),
+                    parent_kv=None,
+                    parent_prompt_pages=None,
+                    prompt_blocks=None,
+                )
+                current_pages = ((11, 55), *initial_pages[1:]) if changed else initial_pages
+
+                with (
+                    patch.object(model_runner, "set_forward_context", return_value=nullcontext()),
+                    patch.object(
+                        model_runner, "set_sp_forward_context", return_value=nullcontext()
+                    ),
+                ):
+                    torch.testing.assert_close(
+                        runner._decode_parent_kv(owner, 1), torch.arange(4) + 1
+                    )
+                    self.assertIs(owner.parent_kv, session)
+                    self.assertEqual(owner.parent_prompt_pages, initial_pages)
+                    stage.kv_blocks = tuple((*row, 91) for row in current_pages)
+                    torch.testing.assert_close(
+                        runner._decode_parent_kv(owner, 2), torch.arange(4) + 2
+                    )
+
+                self.assertEqual(pool.begin.call_count, 1)
+                blocks, prompt_lengths = pool.begin.call_args.args
+                self.assertEqual(tuple(tuple(row.tolist()) for row in blocks), initial_pages)
+                self.assertEqual(prompt_lengths, lengths)
+                self.assertIsNone(owner.parent_kv)
+                if changed:
+                    self.assertEqual(session.bind_prefix_blocks.call_count, 1)
+                    (blocks,) = session.bind_prefix_blocks.call_args.args
+                    self.assertEqual(tuple(tuple(row.tolist()) for row in blocks), current_pages)
+                    self.assertEqual(events, [1, "rebind", 2])
+                else:
+                    session.bind_prefix_blocks.assert_not_called()
+                    self.assertEqual(events, [1, 2])
 
     def test_wide_decode_restores_native_kv_on_model_failure(self) -> None:
         from contextlib import nullcontext
@@ -803,7 +1017,7 @@ class ModelRunnerTest(TestCase):
         import torch
 
         from vllm_gr.config import ConstraintMode
-        from vllm_gr.v1.worker.mlu.parent_kv import parent_kv_batch_sizes
+        from vllm_gr.v1.worker.mlu.parent_kv import _mlu_ops, parent_kv_batch_sizes
 
         model = SimpleNamespace(
             max_model_len=1040,
@@ -851,9 +1065,24 @@ class ModelRunnerTest(TestCase):
                         parent_kv_batch_sizes(gr, config, 16, sentinel.device), (1, 4, 8)
                     )
             with patch.object(config.cache_config, "enable_prefix_caching", True):
-                self.assertEqual(parent_kv_batch_sizes(gr, config, 16, sentinel.device), ())
-            with patch.object(model.hf_config, "vocab_size", 151936):
-                self.assertEqual(parent_kv_batch_sizes(gr, config, 16, sentinel.device), ())
+                with patch.object(_mlu_ops, "flash_attention", None, create=True):
+                    self.assertEqual(parent_kv_batch_sizes(gr, config, 16, sentinel.device), ())
+                with patch.object(_mlu_ops, "flash_attention", Mock(), create=True):
+                    self.assertEqual(parent_kv_batch_sizes(gr, config, 16, sentinel.device), (1,))
+                    with (
+                        patch.object(deployment, "beam_batch_sizes", (1, 2, 4, 8)),
+                        patch.object(deployment, "mlu_paged_decode", True),
+                    ):
+                        self.assertEqual(
+                            parent_kv_batch_sizes(gr, config, 16, sentinel.device), (1, 4, 8)
+                        )
+                    for width in (4, 16, 32):
+                        with self.subTest(width=width), patch.object(gr, "beam_max_width", width):
+                            self.assertEqual(
+                                parent_kv_batch_sizes(gr, config, 16, sentinel.device), ()
+                            )
+                    with patch.object(model.hf_config, "vocab_size", 151936):
+                        self.assertEqual(parent_kv_batch_sizes(gr, config, 16, sentinel.device), ())
 
     def test_long_shared_tail_uses_only_live_rows_for_full_width(self) -> None:
         import torch

@@ -256,20 +256,21 @@ the profile below. The runtime must provide paged single-query Attention.
   `max-model-len`.
 - Batches of one, four, or eight requests. Configure the supported request
   counts with `gr.beam_batch_sizes`.
-- Prefix caching, chunked Prefill, the tiled LM head, GR graphs, and LoRA are
-  disabled.
+- Chunked Prefill, the tiled LM head, GR graphs, and LoRA are disabled.
+  Prefix caching is supported with W128 grouped prompt Attention. Other
+  incremental widths require prefix caching to be disabled.
 
 The scorer selected by the existing Beam configuration handles requests
 outside this profile and requests that exceed the incremental workspace
 budget.
 
 Each Decode stage runs the model only for the new token in each Beam.
-The runner copies Prefill pages into a separate workspace and shares
-complete pages among the Beams of one request. Each Beam has its own partial
-prompt page and suffix storage. The second stage inherits the selected
-parent's KV before writing the child token and uses another private page if
-the child crosses a page boundary. Complete rankings and cumulative log
-probabilities can differ from native BF16 full-sequence replay.
+W128 grouped Attention reads native prompt pages, including pages reused by
+Prefix Cache, and gives each Beam private suffix storage. Other supported
+incremental layouts copy Prefill pages into a workspace and share complete
+pages among the Beams of one request. The second stage inherits the selected
+parent's KV. Complete rankings and cumulative log probabilities can differ
+from native BF16 full-sequence replay.
 
 The additional workspace depends on the deployed width, batch capacity, and
 maximum prompt length. For example, W128 with B8 and `max-model-len=1026`

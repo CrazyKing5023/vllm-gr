@@ -101,6 +101,7 @@ class _BeamOwner:
     logits: torch.Tensor | CompactBeamScores | None = None
     terminal: bool = False
     parent_kv: MLUParentKVSession | MLUGroupedParentKVSession | None = None
+    parent_prompt_pages: tuple[tuple[int, ...], ...] | None = None
 
 
 class MLUGRModelRunner(MLUModelRunner):
@@ -283,7 +284,7 @@ class MLUGRModelRunner(MLUModelRunner):
                     batch_size=len(request.items),
                     steps=stage.beam_params.max_tokens,
                 ),
-                self._prompt_block_ids(stage),
+                self._prompt_block_ids(self._prompt_block_rows(stage)),
                 request.protocol_version,
             )
             self._gr_owner = owner
@@ -310,7 +311,7 @@ class MLUGRModelRunner(MLUModelRunner):
         if not owner.terminal:
             owner.logits = self._decode_logits(owner)
 
-    def _prompt_block_ids(self, stage: GRStageMetadata) -> tuple[torch.Tensor, ...]:
+    def _prompt_block_rows(self, stage: GRStageMetadata) -> tuple[tuple[int, ...], ...]:
         block_size = self.kv_cache_config.kv_cache_groups[0].kv_cache_spec.block_size
         pages = tuple(
             (length + block_size - 1) // block_size for length in stage.num_prompt_tokens_by_request
@@ -321,10 +322,10 @@ class MLUGRModelRunner(MLUModelRunner):
             or any(len(row) < count for row, count in zip(stage.kv_blocks, pages, strict=True))
         ):
             raise ValueError("MLU Beam dispatch does not identify all native prompt KV pages")
-        return tuple(
-            torch.tensor(row[:count], dtype=torch.int32, device=self.device)
-            for row, count in zip(stage.kv_blocks, pages, strict=True)
-        )
+        return tuple(row[:count] for row, count in zip(stage.kv_blocks, pages, strict=True))
+
+    def _prompt_block_ids(self, rows: tuple[tuple[int, ...], ...]) -> tuple[torch.Tensor, ...]:
+        return tuple(torch.tensor(row, dtype=torch.int32, device=self.device) for row in rows)
 
     def _prefill_logits(self, scheduled, original, *args, **kwargs) -> torch.Tensor:
         # vLLM 0.33 stages native prefill tokens with a list truth test.
@@ -365,11 +366,11 @@ class MLUGRModelRunner(MLUModelRunner):
             )
             indices = indices.index_select(0, order)
         self.postprocess_num_computed_tokens(batch)
-        if isinstance(pool, MLUBatchedNativeBeamDecode) and not (
-            owner.state.beam_width == 128
-            and self._parent_kv_admits(owner)
-            and all(request.num_computed_tokens == 0 for request in scheduled.scheduled_new_reqs)
-        ):
+        if owner.state.beam_width == 128 and self._parent_kv_admits(owner):
+            # The native runner selects the final query even after a cache hit.
+            # The incremental Decode reads that request's complete native KV.
+            return self.model.compute_logits(native.hidden_states[indices]).contiguous()
+        if isinstance(pool, MLUBatchedNativeBeamDecode):
             # Native Prefill can choose a different BF16 kernel for ragged
             # batches and cache hits. Calibrate root scores in each prompt's
             # cold geometry after recording the native cache progress.
@@ -479,12 +480,24 @@ class MLUGRModelRunner(MLUModelRunner):
         pool = self._gr_parent_kv
         assert pool is not None
         session, owner.parent_kv = owner.parent_kv, None
+        cache_enabled = self.vllm_config.cache_config.enable_prefix_caching
         if depth == 1:
             if not self._parent_kv_admits(owner):
                 return None
-            session = pool.begin(owner.prompt_blocks, stage.num_prompt_tokens_by_request)
+            prompt_blocks = owner.prompt_blocks
+            if cache_enabled:
+                # Use the pages leased for this Decode dispatch, including
+                # any cached pages and the rest of the completed Prefill.
+                owner.parent_prompt_pages = self._prompt_block_rows(stage)
+                prompt_blocks = self._prompt_block_ids(owner.parent_prompt_pages)
+            session = pool.begin(prompt_blocks, stage.num_prompt_tokens_by_request)
         elif depth != CONSTRAINT_TABLE_MAX_DECODE_STEPS - 1 or session is None:
             return None
+        elif cache_enabled:
+            prompt_pages = self._prompt_block_rows(stage)
+            if prompt_pages != owner.parent_prompt_pages:
+                assert isinstance(session, MLUGroupedParentKVSession)
+                session.bind_prefix_blocks(self._prompt_block_ids(prompt_pages))
 
         rows = state.input_ids.numel()
         positions = session.positions(depth)

@@ -51,6 +51,10 @@ def _join_block_ids(chunks: list[torch.Tensor]) -> torch.Tensor | None:
     return (chunks[0] if len(chunks) == 1 else torch.cat(chunks)).long()
 
 
+def _supports_grouped_prompt_attention(width: int) -> bool:
+    return width == 128 and callable(getattr(_mlu_ops, "flash_attention", None))
+
+
 def parent_kv_batch_sizes(
     gr: GRConfig, config: VllmConfig, block_size: int | None, device: torch.device
 ) -> tuple[int, ...]:
@@ -67,7 +71,10 @@ def parent_kv_batch_sizes(
         or configured_constraint_mode(gr) is not ConstraintMode.TABLE
         or deployment.prefill_graph_enabled
         or (not deployment.mlu_paged_decode and deployment.beam_batch_sizes != (1,))
-        or config.cache_config.enable_prefix_caching
+        or (
+            config.cache_config.enable_prefix_caching
+            and not _supports_grouped_prompt_attention(width)
+        )
         or config.scheduler_config.enable_chunked_prefill
         or not config.model_config.enforce_eager
         or config.model_config.max_model_len <= _DECODE_STEPS
@@ -178,6 +185,11 @@ class MLUGroupedParentKVSession:
     width: int
     max_prompt_length: int
 
+    def bind_prefix_blocks(self, prompt_blocks: tuple[torch.Tensor, ...]) -> None:
+        """Refresh the read-only native page IDs from the current dispatch."""
+        for row, block_ids in zip(self.prefix_tables, prompt_blocks, strict=True):
+            row[: block_ids.numel()].copy_(block_ids)
+
     def positions(self, depth: int) -> torch.Tensor:
         return self.prompt_positions + (depth - 1)
 
@@ -257,9 +269,7 @@ class MLUParentKVPool:
     ) -> None:
         self._native_kv = _native_prefix_caches(layers, width)
         self._group_prompt_attention = (
-            group_prompt_attention
-            and width == 128
-            and callable(getattr(_mlu_ops, "flash_attention", None))
+            group_prompt_attention and _supports_grouped_prompt_attention(width)
         )
         self._layer_indices = {name: index for index, name in enumerate(self._native_kv)}
         sample = next(iter(self._native_kv.values()))[0]
