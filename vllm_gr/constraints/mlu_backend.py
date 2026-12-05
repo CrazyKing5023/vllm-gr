@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 
-"""Eager Torch constraint selection on MLU."""
+"""Constraint selection on MLU."""
 
 from __future__ import annotations
+
+from importlib.util import find_spec
 
 import torch
 
@@ -159,7 +161,16 @@ class MLUConstraintBackend:
         token_ids, valid_mask = self._candidates(tensors, metadata, compact_single_child=True)
         token_ids = token_ids.masked_fill(~valid_mask, 0)
         if unscaled:
-            logprobs, invalid_rows = score_unscaled_selected_tokens(logits, token_ids, valid_mask)
+            scored = None
+            # Launch the tiled reduction only when the vocabulary is large
+            # enough to give it useful work.
+            if logits.shape[1] >= 4096 and find_spec("triton") is not None:
+                from vllm_gr.ops.mlu import beam_catalog_score
+
+                scored = beam_catalog_score.score_single_child_mlu(logits, token_ids, valid_mask)
+            if scored is None:
+                scored = score_unscaled_selected_tokens(logits, token_ids, valid_mask)
+            logprobs, invalid_rows = scored
         else:
             logprobs = score_selected_tokens(logits, token_ids, valid_mask, metadata.temperatures)
             invalid_rows = (logits.isnan() | logits.isposinf()).any(dim=1)
