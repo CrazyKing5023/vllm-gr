@@ -73,6 +73,18 @@ class _PagedDecodeContext:
 
 
 @dataclass(frozen=True)
+class MLUParentKVDecodeContext:
+    layer_indices: Mapping[str, int]
+    pages: torch.Tensor
+    block_tables: torch.Tensor
+    query_offsets: torch.Tensor
+    context_lengths: torch.Tensor
+    private_slots: torch.Tensor
+    active_rows: torch.Tensor
+    kv_length: int
+
+
+@dataclass(frozen=True)
 class _PagedSuffixContext:
     layers: Mapping[str, _PagedLayerKV]
     block_tables: torch.Tensor
@@ -141,6 +153,7 @@ class _RaggedPackedSuffixContext:
 _DecodeFrame = (
     _DecodeContext
     | _PagedDecodeContext
+    | MLUParentKVDecodeContext
     | _PagedSuffixContext
     | _PackedSuffixContext
     | _LongPagedTailContext
@@ -1172,6 +1185,10 @@ class MLUBeamAttentionImpl(TMOFlashAttentionImpl):
                 output_block_scale=output_block_scale,
                 kwargs=kwargs if kwargs is not None else {},
             )
+        if isinstance(decode, MLUParentKVDecodeContext):
+            if output_scale is not None or output_block_scale is not None:
+                raise ValueError("MLU parent KV Decode requires unquantized output")
+            return self._forward_parent_kv(decode, layer, query, key, value, output)
         if isinstance(
             decode,
             (
@@ -1257,6 +1274,54 @@ class MLUBeamAttentionImpl(TMOFlashAttentionImpl):
         )
         output.copy_(merged.masked_fill_(~active, 0))
         return output
+
+    def _forward_parent_kv(
+        self,
+        decode: MLUParentKVDecodeContext,
+        layer: Attention,
+        query: torch.Tensor,
+        key: torch.Tensor | None,
+        value: torch.Tensor | None,
+        output: torch.Tensor | None,
+    ) -> torch.Tensor:
+        rows = decode.context_lengths.numel()
+        if (
+            output is None
+            or key is None
+            or value is None
+            or query.dtype != key.dtype
+            or query.dtype != value.dtype
+            or query.dtype != torch.bfloat16
+            or query.shape != (rows, self.num_heads, self.head_size)
+            or output.shape != query.shape
+            or key.shape != (rows, self.num_kv_heads, self.head_size)
+            or value.shape != key.shape
+        ):
+            raise RuntimeError("Unexpected MLU parent KV Decode inputs")
+        key_cache, value_cache = decode.pages[decode.layer_indices[layer.layer_name]].unbind(0)
+        _mlu_ops.reshape_paged_cache(
+            key.contiguous(), value.contiguous(), key_cache, value_cache, decode.private_slots
+        )
+        _mlu_ops.single_query_cached_kv_attn(
+            q=query.contiguous(),
+            k_cache=key_cache,
+            v_cache=value_cache,
+            out=output,
+            block_tables=decode.block_tables,
+            context_lens=decode.context_lengths,
+            k_cache_quant_scale=None,
+            v_cache_quant_scale=None,
+            alibi_slopes=None,
+            max_contxt_len=decode.kv_length,
+            windows_size_left=-1,
+            windows_size_right=-1,
+            softmax_scale=self.scale,
+            q_head_dim=1,
+            seq_q=1,
+            query_start_loc=decode.query_offsets,
+            return_lse=False,
+        )
+        return output.masked_fill_(~decode.active_rows[:, None, None], 0)
 
     def _forward_suffix(
         self,

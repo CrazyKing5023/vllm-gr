@@ -172,10 +172,13 @@ can use either ModelRunner on CUDA within the supported scope. The names
 | `gr.constraint_table.max_top_k` | In table mode, this capacity must cover the largest candidate width. CUDA and Ascend table operators support up to 256 candidates per parent. |
 | `gr.result_width` | Number of sequences to return, up to the final retained width. The default (`null`) uses the final retained width. |
 | `gr.worker_decision` | `true` enables worker-side Beam selection. `null` uses the platform default. |
-| `gr.mlu_paged_decode` | Opt in to [paged Beam Decode on MLU](../getting_started/installation/mlu.md#paged-beam-decode) for BF16 Qwen3 profiles with maximum W of 4, 32, or 128. Defaults to `false`. |
+| `gr.mlu_paged_decode` | Enable [paged Beam Decode on MLU](../getting_started/installation/mlu.md#paged-beam-decode) for BF16 Qwen3 profiles with maximum W of 4, 32, or 128. Defaults to `false` for B1-only deployments. MLU enables it automatically when `gr.beam_batch_sizes` includes a size greater than one. |
 | `gr.mlu_streaming_head` | Opt in to [tiled LM-head scoring on MLU](../getting_started/installation/mlu.md#wide-eager-beam-scoring) for unquantized Qwen3 Catalog Beam Decode with TP=1 and W32 or W128. Defaults to `false`. |
 | `gr.enable_radix_topk` | `true` opts into Radix Top-K for fixed-width CUDA Beam Decode. Defaults to `false`. |
 | `gr.max_decode_steps` | Generation capacity, excluding begin and end markers. It must cover the width lists and defaults to 3. |
+
+The MLU worker selects incremental parent KV Decode automatically for the
+qualified OneRec profile. See [incremental parent KV Decode on MLU580](../getting_started/installation/mlu.md#incremental-parent-kv-decode).
 
 Unconstrained generation accepts widths from 1 to 1024. On Ascend,
 unconstrained generation requires equal candidate and retained widths at each
@@ -204,8 +207,9 @@ or the [Ascend quickstart](../getting_started/quickstart.md#ascend).
   the maximum size. Separate HTTP requests are not combined to fill a batch.
   Both CUDA model runners use this list for Prefill and Decode graph capture.
   Ascend has separate Decode graph settings.
-- MLU admits the configured batch sizes from 1 through 8. Batches with more
-  than one prompt require paged Decode with W4, W32, or W128.
+- MLU admits the configured batch sizes from 1 through 8. Configuring more
+  than one prompt per batch automatically selects paged Decode for an
+  eligible BF16 Qwen3 deployment at W4, W32, or W128.
 - `max-num-seqs` must cover the number of prompts in the Beam batch. For
   example, two prompts at width 128 count as two requests for this check.
 - `max-num-batched-tokens` must cover the total prompt tokens at Prefill.

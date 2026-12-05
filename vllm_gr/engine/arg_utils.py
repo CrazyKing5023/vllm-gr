@@ -161,6 +161,7 @@ def create_engine_config(self, usage_context=None, headless=False):
     # VllmConfig creation, CUDA configs keep theirs untouched.
     config.additional_config.pop("vllm_gr_limits", None)
     service.check_and_update_gr_config(config)
+    effective_gr_config = GRConfig.from_vllm_config(config)
     if effective_gr_config.beam_max_width is not None:
         from vllm_gr.config.execution import validate_gr_execution_config
 

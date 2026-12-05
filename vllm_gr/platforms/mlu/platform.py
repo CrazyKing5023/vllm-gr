@@ -83,7 +83,10 @@ class MLUGRPlatform(GRPlatform, MLUPlatform):
         gr = GRConfig.from_vllm_config(config)
         width = gr.beam_max_width
         deployment = gr.deployment
-        if deployment.mlu_paged_decode and (
+        batch_sizes = deployment.beam_batch_sizes
+        max_batch_size = max(batch_sizes)
+        paged_decode = deployment.mlu_paged_decode or (width is not None and max_batch_size > 1)
+        if paged_decode and (
             width not in _PAGED_BEAM_WIDTHS or config.model_config.hf_config.model_type != "qwen3"
         ):
             supported = ", ".join(map(str, _PAGED_BEAM_WIDTHS))
@@ -115,12 +118,8 @@ class MLUGRPlatform(GRPlatform, MLUPlatform):
                     "MLU GR requires an enabled canonical platform table with "
                     f"max_top_k >= {candidate_width}"
                 )
-        batch_sizes = deployment.beam_batch_sizes
         if any(size not in SUPPORTED_BEAM_BATCH_SIZES for size in batch_sizes):
             raise ValueError(f"MLU GR supports Beam batch sizes in {SUPPORTED_BEAM_BATCH_SIZES}")
-        max_batch_size = max(batch_sizes)
-        if max_batch_size > 1 and not deployment.mlu_paged_decode:
-            raise ValueError("MLU GR B>1 requires gr.mlu_paged_decode: true")
         parallel = getattr(config, "parallel_config", None)
         tp = getattr(parallel, "tensor_parallel_size", 1)
         quantization = getattr(config.model_config, "quantization", None)
@@ -163,12 +162,10 @@ class MLUGRPlatform(GRPlatform, MLUPlatform):
             raise ValueError("MLU GR requires CUSTOM Beam attention")
         if deployment.prefill_graph_enabled and not gr.beam_graph_enabled:
             raise ValueError("MLU GR Prefill graphs require GR Decode graphs")
-        graph_attention = deployment.mlu_paged_decode or (
-            width == _GRAPH_BEAM_WIDTH and max_batch_size == 1
-        )
+        graph_attention = paged_decode or (width == _GRAPH_BEAM_WIDTH and max_batch_size == 1)
         graph_max_model_len = (
             _WIDE_GRAPH_MAX_MODEL_LEN
-            if width in _WIDE_BEAM_WIDTHS and deployment.mlu_paged_decode
+            if width in _WIDE_BEAM_WIDTHS and paged_decode
             else _GRAPH_MAX_MODEL_LEN
         )
         if gr.beam_graph_enabled and (
@@ -202,6 +199,9 @@ class MLUGRPlatform(GRPlatform, MLUPlatform):
         from vllm_gr.v1.core.sched.mlu_scheduler import configure_gr_scheduler
 
         configure_gr_scheduler(config)
+        if paged_decode and not deployment.mlu_paged_decode:
+            effective_deployment = replace(deployment, mlu_paged_decode=True)
+            replace(gr, deployment=effective_deployment).write_to_vllm_config(config)
 
     def get_beam_limits(self, config: VllmConfig) -> BeamLimits:
         limits = super().get_beam_limits(config)

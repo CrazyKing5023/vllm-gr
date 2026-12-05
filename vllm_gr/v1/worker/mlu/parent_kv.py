@@ -1,0 +1,319 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
+
+"""Request-local parent KV for incremental OneRec Beam Decode on MLU580."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+import torch
+from vllm_mlu import _mlu_ops
+
+from vllm_gr.config.models import (
+    CONSTRAINT_TABLE_MAX_DECODE_STEPS,
+    ConstraintMode,
+    configured_constraint_mode,
+)
+from vllm_gr.v1.attention.backends.beam_attn_mlu import (
+    MLUParentKVDecodeContext,
+    _activate_decode,
+    _native_prefix_caches,
+)
+
+from .native_decode import supports_onerec_bf16_decode
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+    from contextlib import AbstractContextManager
+
+    from vllm.config import VllmConfig
+    from vllm.model_executor.layers.attention.attention import Attention
+    from vllm.v1.kv_cache_interface import KVCacheSpec
+
+    from vllm_gr.config import GRConfig
+
+_SUPPORTED_BATCHES = (1, 4, 8)
+_SUPPORTED_WIDTHS = (4, 32, 128)
+_ONEREC_VOCAB_SIZE = 176384
+_PAGE_SIZE = 16
+_REFERENCE_PROMPT_LENGTH = 1024
+_DECODE_STEPS = CONSTRAINT_TABLE_MAX_DECODE_STEPS - 1
+
+
+def parent_kv_batch_sizes(
+    gr: GRConfig, config: VllmConfig, block_size: int | None, device: torch.device
+) -> tuple[int, ...]:
+    """Admit the OneRec BF16 Eager Catalog Beam deployment."""
+    width = gr.beam_max_width
+    if width not in _SUPPORTED_WIDTHS or block_size != _PAGE_SIZE:
+        return ()
+    deployment = gr.deployment
+    fixed_widths = (width,) * CONSTRAINT_TABLE_MAX_DECODE_STEPS
+    if (
+        deployment.beam_width not in (None, fixed_widths)
+        or deployment.candidate_width not in (None, fixed_widths)
+        or gr.beam_max_decode_steps != CONSTRAINT_TABLE_MAX_DECODE_STEPS
+        or configured_constraint_mode(gr) is not ConstraintMode.TABLE
+        or deployment.prefill_graph_enabled
+        or (not deployment.mlu_paged_decode and deployment.beam_batch_sizes != (1,))
+        or config.cache_config.enable_prefix_caching
+        or config.scheduler_config.enable_chunked_prefill
+        or not config.model_config.enforce_eager
+        or config.model_config.max_model_len <= _DECODE_STEPS
+        or getattr(config.model_config.hf_config, "vocab_size", None) != _ONEREC_VOCAB_SIZE
+        or not callable(getattr(_mlu_ops, "single_query_cached_kv_attn", None))
+        or not supports_onerec_bf16_decode(gr, config, block_size, device)
+    ):
+        return ()
+    return tuple(batch for batch in deployment.beam_batch_sizes if batch in _SUPPORTED_BATCHES)
+
+
+@dataclass(frozen=True, slots=True)
+class _RequestPages:
+    shared: slice
+    private: slice
+    tail_tokens: int
+
+    @property
+    def prompt_blocks(self) -> int:
+        return self.shared.stop - self.shared.start + (self.tail_tokens != 0)
+
+
+@dataclass(frozen=True, slots=True)
+class _DecodeGeometry:
+    slots: torch.Tensor
+    positions: torch.Tensor
+    lengths: torch.Tensor
+    max_length: int
+
+
+@dataclass(frozen=True, slots=True)
+class _ParentKVGeometry:
+    requests: tuple[_RequestPages, ...]
+    pages_used: int
+    block_tables: torch.Tensor
+    request_offsets: torch.Tensor
+    query_offsets: torch.Tensor
+    stages: tuple[_DecodeGeometry, ...]
+    uniform_parent_slots: slice | None
+
+
+@dataclass(slots=True)
+class MLUParentKVSession:
+    """Views leased to one owner from its first Decode through its second."""
+
+    geometry: _ParentKVGeometry
+    layer_indices: Mapping[str, int]
+    pages: torch.Tensor
+    gathered_parents: torch.Tensor
+    width: int
+
+    def positions(self, depth: int) -> torch.Tensor:
+        return self.geometry.stages[depth - 1].positions
+
+    def _inherit(self, parent_ids: torch.Tensor) -> None:
+        geometry = self.geometry
+        local_rows = parent_ids.view(-1, self.width)
+        first = geometry.requests[0]
+        if geometry.uniform_parent_slots is not None:
+            # A uniform tail layout supports a single gather across the batch.
+            slots = self.pages[:, :, geometry.uniform_parent_slots, :, first.tail_tokens]
+            global_rows = (local_rows + geometry.request_offsets).flatten().long()
+            torch.index_select(slots, 2, global_rows, out=self.gathered_parents)
+            slots.copy_(self.gathered_parents)
+            return
+
+        local_rows = local_rows.long()
+        for layout, parents in zip(geometry.requests, local_rows.unbind(0), strict=True):
+            slots = self.pages[:, :, layout.private, :, layout.tail_tokens]
+            # Each request uses a different slot or page stride. Reuse
+            # contiguous scratch and finish each gather before writing in place.
+            scratch = self.gathered_parents.view(-1)[: slots.numel()].view(slots.shape)
+            torch.index_select(slots, 2, parents, out=scratch)
+            slots.copy_(scratch)
+
+    def decode(
+        self, depth: int, parent_ids: torch.Tensor, active_rows: torch.Tensor
+    ) -> AbstractContextManager[None]:
+        geometry = self.geometry
+        if depth == _DECODE_STEPS:
+            self._inherit(parent_ids)
+        stage = geometry.stages[depth - 1]
+        return _activate_decode(
+            MLUParentKVDecodeContext(
+                layer_indices=self.layer_indices,
+                pages=self.pages,
+                block_tables=geometry.block_tables,
+                query_offsets=geometry.query_offsets,
+                context_lengths=stage.lengths,
+                private_slots=stage.slots,
+                active_rows=active_rows,
+                kv_length=stage.max_length,
+            )
+        )
+
+
+class MLUParentKVPool:
+    """Own shared Prefill pages and private suffix pages in one vendor KV pool."""
+
+    @staticmethod
+    def _max_pages_per_request(width: int, max_model_len: int) -> int:
+        max_prompt = max_model_len - _DECODE_STEPS
+        pages = max_prompt // _PAGE_SIZE + width
+        # A tail ending one slot before the boundary needs two contiguous
+        # private pages for each Beam. Only this remainder can cross in D2.
+        if max_prompt >= _PAGE_SIZE - 1:
+            crossing_pages = (max_prompt - _PAGE_SIZE + 1) // _PAGE_SIZE + 2 * width
+            pages = max(pages, crossing_pages)
+        return pages
+
+    @staticmethod
+    def estimate_device_bytes(
+        specs: Mapping[str, KVCacheSpec],
+        batch_sizes: tuple[int, ...],
+        *,
+        width: int,
+        max_model_len: int,
+    ) -> int:
+        max_batch = max(batch_sizes)
+        rows = max_batch * width
+        pages = max_batch * MLUParentKVPool._max_pages_per_request(width, max_model_len)
+        kv_bytes = sum(spec.page_size_bytes for spec in specs.values())
+        max_columns = (max_model_len + _PAGE_SIZE - 1) // _PAGE_SIZE
+        # Bound the retained reference geometries and one live variable shape.
+        geometry_bytes = sum(
+            (batch * width * (max_columns + 1 + 3 * _DECODE_STEPS) + 1) * 4
+            for batch in (*batch_sizes, max_batch)
+        )
+        return pages * kv_bytes + rows * (kv_bytes // _PAGE_SIZE) + geometry_bytes
+
+    def __init__(
+        self,
+        layers: Mapping[str, Attention],
+        batch_sizes: tuple[int, ...],
+        *,
+        width: int,
+        max_model_len: int,
+    ) -> None:
+        self._native_kv = _native_prefix_caches(layers, width)
+        self._layer_indices = {name: index for index, name in enumerate(self._native_kv)}
+        sample = next(iter(self._native_kv.values()))[0]
+        _, heads, block_size, head_size = sample.shape
+        if block_size != _PAGE_SIZE:
+            raise ValueError("MLU parent KV requires native 16-token pages")
+        self._width = width
+        self._max_prompt = max_model_len - _DECODE_STEPS
+        self._batch_sizes = batch_sizes
+        max_batch = max(batch_sizes)
+        rows = max_batch * width
+        max_pages = max_batch * self._max_pages_per_request(width, max_model_len)
+        layer_count = len(self._native_kv)
+        self._pages = sample.new_empty((layer_count, 2, max_pages, heads, block_size, head_size))
+        self._gather = sample.new_empty((layer_count * 2 * rows * heads * head_size,))
+        self._reference_geometries = (
+            {
+                (_REFERENCE_PROMPT_LENGTH,) * batch: self._make_geometry(
+                    (_REFERENCE_PROMPT_LENGTH,) * batch
+                )
+                for batch in batch_sizes
+            }
+            if self._max_prompt >= _REFERENCE_PROMPT_LENGTH
+            else {}
+        )
+
+    def _make_geometry(self, lengths: tuple[int, ...]) -> _ParentKVGeometry:
+        width = self._width
+        rows = len(lengths) * width
+        tail_geometry = tuple(divmod(length, _PAGE_SIZE) for length in lengths)
+        next_private = sum(full for full, _ in tail_geometry)
+        width_in_pages = max(
+            (length + _DECODE_STEPS + _PAGE_SIZE - 1) // _PAGE_SIZE for length in lengths
+        )
+        opts = {"device": self._pages.device, "dtype": torch.int32}
+        requests = []
+        all_tables = []
+        all_slots = []
+        next_shared = 0
+        for full, tail in tail_geometry:
+            private_count = (tail + _DECODE_STEPS + _PAGE_SIZE - 1) // _PAGE_SIZE
+            private_end = next_private + width * private_count
+            shared_end = next_shared + full
+            layout = _RequestPages(
+                shared=slice(next_shared, shared_end),
+                private=slice(next_private, private_end, private_count),
+                tail_tokens=tail,
+            )
+            requests.append(layout)
+            shared = torch.arange(next_shared, shared_end, **opts).expand(width, full)
+            private = torch.arange(next_private, private_end, **opts).view(width, private_count)
+            padding = private[:, -1:].expand(width, width_in_pages - full - private_count)
+            all_tables.append(torch.cat((shared, private, padding), dim=1))
+            all_slots.append(private[:, 0] * _PAGE_SIZE + tail)
+            next_shared = shared_end
+            next_private = private_end
+        slots = torch.cat(all_slots)
+        prompt_lengths = torch.tensor(lengths, **opts).repeat_interleave(width)
+        row_offsets = torch.arange(rows + 1, **opts)
+        tail = requests[0].tail_tokens
+        uniform_private = (
+            slice(requests[0].private.start, next_private, requests[0].private.step)
+            if all(request.tail_tokens == tail for request in requests)
+            else None
+        )
+        max_prompt = max(lengths)
+        return _ParentKVGeometry(
+            requests=tuple(requests),
+            pages_used=next_private,
+            block_tables=torch.cat(all_tables, dim=0),
+            request_offsets=row_offsets[:-1].view(len(lengths), width)[:, :1],
+            query_offsets=row_offsets,
+            stages=tuple(
+                _DecodeGeometry(
+                    slots + step,
+                    prompt_lengths + step,
+                    prompt_lengths + step + 1,
+                    max_prompt + step + 1,
+                )
+                for step in range(_DECODE_STEPS)
+            ),
+            uniform_parent_slots=uniform_private,
+        )
+
+    def supports_batch(self, batch: int) -> bool:
+        return batch in self._batch_sizes
+
+    def begin(
+        self, prompt_blocks: tuple[torch.Tensor, ...], lengths: tuple[int, ...]
+    ) -> MLUParentKVSession:
+        if (
+            not self.supports_batch(len(lengths))
+            or len(prompt_blocks) != len(lengths)
+            or any(not 0 < length <= self._max_prompt for length in lengths)
+        ):
+            raise ValueError("MLU parent KV Decode received invalid prompt geometry")
+        geometry = self._reference_geometries.get(lengths)
+        if geometry is None:
+            geometry = self._make_geometry(lengths)
+        pages = self._pages[:, :, : geometry.pages_used]
+        first_pool = pages[:, :, geometry.requests[0].private, :, 0]
+        scratch_shape = (*first_pool.shape[:2], len(lengths) * self._width, *first_pool.shape[3:])
+        scratch_size = first_pool.numel() * len(lengths)
+        gathered = self._gather[:scratch_size].view(scratch_shape)
+        for layout, block_ids in zip(geometry.requests, prompt_blocks, strict=True):
+            if block_ids.numel() != layout.prompt_blocks:
+                raise RuntimeError("MLU parent KV Decode needs every native Prefill page")
+            # A full prompt page is immutable and shared across the request.
+            # Each Beam owns its partial page so either Decode step can append.
+            source_ids = block_ids.long()
+            for name, kv in self._native_kv.items():
+                layer = pages[self._layer_indices[name]]
+                for source, destination in zip(kv, layer.unbind(0), strict=True):
+                    target = destination[layout.shared]
+                    if target.shape[0]:
+                        torch.index_select(source, 0, source_ids[: target.shape[0]], out=target)
+                    if layout.tail_tokens:
+                        tail = source.index_select(0, source_ids[-1:])[:, :, : layout.tail_tokens]
+                        destination[layout.private, :, : layout.tail_tokens].copy_(tail)
+        return MLUParentKVSession(geometry, self._layer_indices, pages, gathered, self._width)

@@ -69,42 +69,68 @@ class MLUGRWorker(MLUWorker):
             supports_long_shared_tail,
             uses_native_decode,
         )
+        from .parent_kv import MLUParentKVPool, parent_kv_batch_sizes
 
         max_batch = max(gr.deployment.beam_batch_sizes)
         if max_batch == 1 and not uses_native_decode(width) and not gr.deployment.mlu_paged_decode:
-            return available
+            block_size = getattr(self.cache_config, "block_size", None)
+            if block_size is None or not parent_kv_batch_sizes(
+                gr, self.vllm_config, block_size, self.device
+            ):
+                return available
         specs = self.get_kv_cache_spec()
+        max_model_len = self.model_config.max_model_len
         if max_batch > 1:
             workspace = MLUBatchedNativeBeamDecode.estimate_batched_device_bytes(
                 specs,
                 width,
                 max_batch,
-                self.model_config.max_model_len,
+                max_model_len,
                 num_attention_heads=self.model_config.get_num_attention_heads(self.parallel_config),
             )
         elif uses_native_decode(width) and gr.deployment.mlu_paged_decode:
             workspace = MLUWidePagedBeamDecode.estimate_wide_device_bytes(
                 specs,
                 width,
-                self.model_config.max_model_len,
+                max_model_len,
                 self.model_config.get_num_attention_heads(self.parallel_config),
             )
         elif uses_native_decode(width):
-            workspace = MLUNativeBeamDecode.estimate_device_bytes(
-                specs, self.model_config.max_model_len
-            )
-        else:
+            workspace = MLUNativeBeamDecode.estimate_device_bytes(specs, max_model_len)
+        elif gr.deployment.mlu_paged_decode:
             from vllm_gr.v1.attention.backends.beam_attn_mlu import MLUPagedBeamKVPool
 
-            workspace = MLUPagedBeamKVPool.estimate_device_bytes(
-                specs, width, self.model_config.max_model_len
-            )
-        if width == 128 and specs:
+            workspace = MLUPagedBeamKVPool.estimate_device_bytes(specs, width, max_model_len)
+        else:
+            workspace = 0
+        if specs:
             spec = next(iter(specs.values()))
-            if str(spec.dtype) == "torch.bfloat16" and supports_long_shared_tail(
-                gr, self.vllm_config, spec.block_size, self.device
-            ):
-                workspace += MLUNativeBeamDecode.estimate_long_tail_device_bytes(specs)
+            if str(spec.dtype) == "torch.bfloat16":
+                if supports_long_shared_tail(gr, self.vllm_config, spec.block_size, self.device):
+                    workspace += MLUNativeBeamDecode.estimate_long_tail_device_bytes(specs)
+                parent_batches = parent_kv_batch_sizes(
+                    gr, self.vllm_config, spec.block_size, self.device
+                )
+                if parent_batches:
+                    parent_bytes = MLUParentKVPool.estimate_device_bytes(
+                        specs, parent_batches, width=width, max_model_len=max_model_len
+                    )
+                    # The scheduler reserves the complete logical generation
+                    # extent, one token beyond the kernel's two Decode appends.
+                    native_length = max_model_len + 1
+                    pages_per_request = (native_length + spec.block_size - 1) // spec.block_size
+                    native_pages = max(parent_batches) * pages_per_request + 1
+                    native_bytes = native_pages * sum(
+                        item.page_size_bytes for item in specs.values()
+                    )
+                    fits = workspace + parent_bytes + native_bytes <= available
+                    self.model_runner._gr_parent_kv_budget_available = fits
+                    if fits:
+                        workspace += parent_bytes
+                    else:
+                        logger.info("MLU parent KV disabled by the available workspace budget")
+        if workspace == 0:
+            return available
         available -= workspace
         if available <= 0:
             raise ValueError(
@@ -117,6 +143,9 @@ class MLUGRWorker(MLUWorker):
         self.peak_activation_memory += workspace
         logger.info("Reserved %d bytes from native KV memory for Beam Decode", workspace)
         return available
+
+    def gr_parent_kv_status(self) -> dict[str, bool | int]:
+        return self.model_runner.gr_parent_kv_status()
 
     def reload_trie(self, path: str, version: str) -> dict:
         runner = self.model_runner

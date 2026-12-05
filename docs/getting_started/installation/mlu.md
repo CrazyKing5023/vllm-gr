@@ -109,21 +109,23 @@ deployment.
 
 ## Atomic Beam batches
 
-For W4, W32 and W128, set `gr.beam_batch_sizes: [1, 2, 4]` and
-`gr.mlu_paged_decode: true`. Add entries up to `8` for larger batches.
-The native Prefill runs for the full batch and
-records cache progress. Root scores use single-request cold geometry. Each
-Decode stage seeds one native prefix per prompt and packs compatible suffixes
-across prompts in bounded groups. Short batches can mix lengths in one
-forward. Longer groups use each prompt-plus-suffix extent to retain native
-BF16 geometry, and the runner uses independent native scoring above the
-qualified packed limit.
+For W4, W32 and W128, set `gr.beam_batch_sizes: [1, 2, 4]`. Add entries
+up to `8` for larger batches. Eligible MLU deployments select paged Decode
+automatically. The native Prefill runs for the full batch and records cache
+progress. Eligible OneRec requests use
+[incremental parent KV Decode](#incremental-parent-kv-decode).
+For the existing paged scorer, root scores use single-request cold geometry.
+Each Decode stage seeds one native prefix per prompt and packs compatible
+suffixes across prompts in bounded groups. Short batches can mix lengths in
+one forward. Longer groups use each prompt-plus-suffix extent to retain
+native BF16 geometry, and the runner uses independent native scoring above
+the qualified packed limit.
 
 Set `max-num-seqs` to at least the largest configured batch size.
 The `max-num-batched-tokens` budget must cover
 both the sum of the batched prompt tokens and the largest `B * W` Decode stage.
 
-Pass two or four prompts together to `GRLLM.beam_search()`, or send one
+Pass a configured number of prompts to `GRLLM.beam_search()`, or send one
 `/v1/completions` call with a prompt array of that length. The prompts can
 have different token lengths and select different Tries from the same table.
 The response preserves prompt order and each prompt's Beam ranking. If a
@@ -199,9 +201,12 @@ two and four prompts per call. The reply contains standard Beam columns.
 
 ## Paged Beam Decode
 
-Set `gr.mlu_paged_decode: true` to opt in to shared paged KV for Beam Decode.
-The option defaults to `false` and supports maximum widths of 4, 32, or 128 on
-the Qwen3 architecture, including OneRec. Use BF16,
+The MLU platform selects shared paged KV for Beam Decode when
+`gr.beam_batch_sizes` includes a size greater than one. For a B1-only
+deployment, set `gr.mlu_paged_decode: true` to select the paged scorer.
+The setting defaults to `false` for B1-only deployments. Paged Decode
+supports maximum widths of 4, 32, or 128 on the Qwen3 architecture, including
+OneRec. Use BF16,
 `VLLM_USE_V2_MODEL_RUNNER=1`, and native `enforce-eager: true`.
 
 W4 reads the prompt and retained private suffix in one attention call.
@@ -224,9 +229,10 @@ continuations where needed. From 192 tokens onward, these
 calls use the native Prefill query length with zeros in the prompt query
 rows and real queries in the suffix rows. The runner only uses the suffix
 outputs. This preserves the BF16 scores and ranks from native Prefill on
-the qualified MLU580 runtime. At 512 tokens and above, scoring uses the
-native single-request geometry. Models with other head layouts use native replay
-above 160 tokens.
+the qualified MLU580 runtime. At 512 tokens and above, this scorer uses the
+native single-request geometry. Models with other head layouts use native
+replay above 160 tokens. The incremental profile below can carry Prefill
+and parent KV into both Decode stages without replaying prompt rows.
 
 The Worker sizes the workspace from `max-model-len` and reserves it before
 automatic native KV sizing. An explicit `kv-cache-memory-bytes` still sets the
@@ -236,6 +242,41 @@ to that allocation. For OneRec, the W4 workspace uses about 56 MiB at
 workspace, private suffix pages for one short group, and a packed prefix
 and staging buffer for longer sequences. A maximum length of 192 tokens
 or more also reserves one shared query and output tile for long Attention.
+
+### Incremental parent KV Decode
+
+The MLU580 worker selects incremental parent KV Decode automatically for
+the profile below. The runtime must provide paged single-query Attention.
+
+- Unquantized OneRec-1.7B, ModelRunner V2 Eager, TP1 and PP1, with BF16 weights
+  and KV storage.
+- Three Catalog Beam stages with an equal, fixed Beam and candidate width of
+  4, 32, or 128. Prompts in one batch can have different lengths. The longest
+  prompt, including the SID start token, must fit with two Decode tokens in
+  `max-model-len`.
+- Batches of one, four, or eight requests. Configure the supported request
+  counts with `gr.beam_batch_sizes`.
+- Prefix caching, chunked Prefill, the tiled LM head, GR graphs, and LoRA are
+  disabled.
+
+The scorer selected by the existing Beam configuration handles requests
+outside this profile and requests that exceed the incremental workspace
+budget.
+
+Each Decode stage runs the model only for the new token in each Beam.
+The runner copies Prefill pages into a separate workspace and shares
+complete pages among the Beams of one request. Each Beam has its own partial
+prompt page and suffix storage. The second stage inherits the selected
+parent's KV before writing the child token and uses another private page if
+the child crosses a page boundary. Complete rankings and cumulative log
+probabilities can differ from native BF16 full-sequence replay.
+
+The additional workspace depends on the deployed width, batch capacity, and
+maximum prompt length. For example, W128 with B8 and `max-model-len=1026`
+reserves about 4.47 GiB, including room for requests whose suffixes cross a
+page boundary. Automatic native KV sizing reserves this memory. With explicit
+`kv-cache-memory-bytes`, allow this workspace in addition to the native KV
+allocation and the existing Beam workspaces.
 
 ## GR Graph execution
 

@@ -3,7 +3,9 @@
 
 """Host contracts on the pinned vendor Python environment."""
 
+import json
 from contextlib import nullcontext
+from dataclasses import asdict
 from importlib.util import find_spec
 from types import SimpleNamespace
 from unittest import TestCase, main, skipUnless
@@ -264,7 +266,18 @@ class PlatformTest(TestCase):
                 service.check_and_update_gr_config(config)
             with (
                 patch.object(deployment, "mlu_paged_decode", False),
-                self.assertRaisesRegex(ValueError, "requires gr.mlu_paged_decode: true"),
+                patch.object(config.model_config.hf_config, "model_type", "qwen2"),
+                self.assertRaisesRegex(
+                    ValueError, "mlu_paged_decode requires a Qwen3 Beam profile"
+                ),
+            ):
+                service.check_and_update_gr_config(config)
+            with (
+                patch.object(deployment, "mlu_paged_decode", False),
+                patch.object(gr, "beam_max_width", 1),
+                self.assertRaisesRegex(
+                    ValueError, "mlu_paged_decode requires a Qwen3 Beam profile"
+                ),
             ):
                 service.check_and_update_gr_config(config)
             with (
@@ -319,6 +332,83 @@ class PlatformTest(TestCase):
                 self.assertRaisesRegex(ValueError, "max_num_seqs >= 4"),
             ):
                 service.check_and_update_gr_config(config)
+
+    def test_engine_publishes_and_logs_effective_paged_decode(self) -> None:
+        from vllm_gr.config import GRConfig
+        from vllm_gr.engine import arg_utils
+        from vllm_gr.platforms.mlu import platform
+
+        service = platform.MLUGRPlatform()
+        scenarios = (
+            (4, [1, 4], False, True),
+            (32, [1, 8], None, True),
+            (128, [1, 4, 8], False, True),
+            (4, [1], False, False),
+            (32, [1], True, True),
+            (None, None, None, False),
+        )
+        for width, batch_sizes, requested, effective in scenarios:
+            with self.subTest(width=width, batch_sizes=batch_sizes, requested=requested):
+                config = SimpleNamespace(
+                    additional_config={"unrelated": 7},
+                    use_v2_model_runner=True,
+                    model_config=SimpleNamespace(
+                        enforce_eager=True,
+                        dtype="torch.bfloat16",
+                        max_model_len=256 if width == 4 else 1024,
+                        hf_config=SimpleNamespace(model_type="qwen3"),
+                    ),
+                    cache_config=SimpleNamespace(cache_dtype="auto"),
+                    scheduler_config=SimpleNamespace(
+                        max_num_batched_tokens=8192, max_num_seqs=8, async_scheduling=True
+                    ),
+                )
+                options = {}
+                payload = {"gr": options}
+                if width is not None:
+                    options.update(
+                        beam_width=[width] * 3,
+                        candidate_width=[width] * 3,
+                        beam_batch_sizes=batch_sizes,
+                        beam_graph_enabled=max(batch_sizes) > 1,
+                        constraint_mode="none",
+                        prefill_graph_enabled=False,
+                        head_slice=0,
+                    )
+                    payload["attention-config"] = {"backend": "CUSTOM"}
+                if requested is not None:
+                    options["mlu_paged_decode"] = requested
+                args = SimpleNamespace(additional_config={"vllm_gr": payload})
+                with (
+                    patch.object(arg_utils, "origin_create_engine_config", return_value=config),
+                    patch.object(arg_utils, "get_current_gr_platform", return_value=service),
+                    patch.object(arg_utils.logger, "info") as log,
+                    patch(
+                        "vllm_gr.v1.core.sched.mlu_scheduler.configure_gr_scheduler"
+                    ) as configure_scheduler,
+                ):
+                    self.assertIs(arg_utils.create_engine_config(args), config)
+
+                publication = config.additional_config["vllm_gr"]
+                worker = SimpleNamespace(additional_config={"vllm_gr": publication})
+                self.assertIs(
+                    GRConfig.from_vllm_config(config).deployment.mlu_paged_decode, effective
+                )
+                self.assertIs(
+                    GRConfig.from_vllm_config(worker).deployment.mlu_paged_decode, effective
+                )
+                log.assert_called_once()
+                self.assertEqual(json.loads(log.call_args.args[1]), publication)
+                self.assertEqual(config.additional_config["unrelated"], 7)
+                self.assertIs(options.get("mlu_paged_decode"), requested)
+                self.assertEqual(
+                    config.additional_config["vllm_gr_limits"],
+                    asdict(service.get_beam_limits(config)),
+                )
+                if width is None:
+                    configure_scheduler.assert_not_called()
+                else:
+                    configure_scheduler.assert_called_once_with(config)
 
     def test_admit_only_explicit_unconstrained_mode_without_catalog(self) -> None:
         from vllm_gr.platforms.errors import GRDeviceRequestError
@@ -391,12 +481,15 @@ class ModelRunnerTest(TestCase):
 
         worker = object.__new__(MLUGRWorker)
         worker.vllm_config = sentinel.config
+        worker.device = sentinel.device
         worker.model_config = SimpleNamespace(max_model_len=256)
         worker.cache_config = SimpleNamespace(kv_cache_memory_bytes=None)
         worker.available_kv_cache_memory_bytes = worker.block_memory = 10240
         worker.peak_memory = 2048
         worker.peak_activation_memory = 1024
-        plans = {"layer": SimpleNamespace(block_size=16, page_size_bytes=128)}
+        plans = {
+            "layer": SimpleNamespace(block_size=16, page_size_bytes=128, dtype="torch.bfloat16")
+        }
         gr = SimpleNamespace(
             beam_max_width=4,
             deployment=SimpleNamespace(mlu_paged_decode=True, beam_batch_sizes=(1,)),
@@ -406,6 +499,7 @@ class ModelRunnerTest(TestCase):
             patch.object(GRConfig, "from_vllm_config", return_value=gr),
             patch.object(MLUWorker, "determine_available_memory", return_value=10240) as budget,
             patch.object(worker, "get_kv_cache_spec", return_value=plans) as spec,
+            patch("vllm_gr.v1.worker.mlu.parent_kv.parent_kv_batch_sizes", return_value=()),
         ):
             self.assertEqual(worker.determine_available_memory(), 10240 - workspace)
             self.assertEqual(worker.available_kv_cache_memory_bytes, 10240 - workspace)
@@ -432,6 +526,7 @@ class ModelRunnerTest(TestCase):
 
         worker = object.__new__(MLUGRWorker)
         worker.vllm_config = sentinel.config
+        worker.device = sentinel.device
         worker.model_config = SimpleNamespace(
             max_model_len=32, get_num_attention_heads=lambda _: 16
         )
@@ -440,7 +535,9 @@ class ModelRunnerTest(TestCase):
         worker.available_kv_cache_memory_bytes = worker.block_memory = 10240
         worker.peak_memory = 2048
         worker.peak_activation_memory = 1024
-        plans = {"layer": SimpleNamespace(block_size=16, page_size_bytes=128)}
+        plans = {
+            "layer": SimpleNamespace(block_size=16, page_size_bytes=128, dtype="torch.bfloat16")
+        }
         gr = SimpleNamespace(
             beam_max_width=4,
             deployment=SimpleNamespace(mlu_paged_decode=True, beam_batch_sizes=(1, 2, 4)),
@@ -452,6 +549,7 @@ class ModelRunnerTest(TestCase):
             patch.object(GRConfig, "from_vllm_config", return_value=gr),
             patch.object(MLUWorker, "determine_available_memory", return_value=10240),
             patch.object(worker, "get_kv_cache_spec", return_value=plans) as spec,
+            patch("vllm_gr.v1.worker.mlu.parent_kv.parent_kv_batch_sizes", return_value=()),
         ):
             self.assertEqual(worker.determine_available_memory(), 10240 - workspace)
             self.assertEqual(worker.available_kv_cache_memory_bytes, 10240 - workspace)
@@ -459,6 +557,56 @@ class ModelRunnerTest(TestCase):
             self.assertEqual(worker.peak_memory, 2048 + workspace)
             self.assertEqual(worker.peak_activation_memory, 1024 + workspace)
             spec.assert_called_once()
+
+    def test_parent_kv_reserves_automatic_budget_for_native_b1(self) -> None:
+        import torch
+
+        from vllm_gr.v1.worker.mlu import parent_kv
+        from vllm_gr.v1.worker.mlu.native_decode import MLUNativeBeamDecode
+        from vllm_gr.v1.worker.mlu.worker import GRConfig, MLUGRWorker, MLUWorker
+
+        available = 200_000
+        worker = object.__new__(MLUGRWorker)
+        worker.vllm_config = sentinel.config
+        worker.model_config = SimpleNamespace(max_model_len=1040)
+        worker.model_runner = SimpleNamespace()
+        worker.device = sentinel.device
+        worker.cache_config = SimpleNamespace(kv_cache_memory_bytes=None, block_size=16)
+        worker.available_kv_cache_memory_bytes = worker.block_memory = available
+        worker.peak_memory = worker.peak_activation_memory = 0
+        specs = {"layer": SimpleNamespace(block_size=16, page_size_bytes=128, dtype=torch.bfloat16)}
+        gr = SimpleNamespace(
+            beam_max_width=128,
+            deployment=SimpleNamespace(mlu_paged_decode=False, beam_batch_sizes=(1,)),
+        )
+        with (
+            patch.object(GRConfig, "from_vllm_config", return_value=gr),
+            patch.object(MLUWorker, "determine_available_memory", return_value=available) as budget,
+            patch.object(worker, "get_kv_cache_spec", return_value=specs),
+            patch.object(parent_kv, "parent_kv_batch_sizes", return_value=(1,)),
+        ):
+            for width in (4, 128):
+                with self.subTest(width=width):
+                    gr.beam_max_width = width
+                    native_bytes = (
+                        MLUNativeBeamDecode.estimate_device_bytes(specs, 1040)
+                        if width == 128
+                        else 0
+                    )
+                    parent_bytes = parent_kv.MLUParentKVPool.estimate_device_bytes(
+                        specs, (1,), width=width, max_model_len=1040
+                    )
+                    budget.return_value = available
+                    self.assertEqual(
+                        worker.determine_available_memory(), available - native_bytes - parent_bytes
+                    )
+                    self.assertTrue(worker.model_runner._gr_parent_kv_budget_available)
+                    budget.return_value = native_bytes + parent_bytes + 66 * 128
+                    self.assertEqual(worker.determine_available_memory(), parent_bytes + 66 * 128)
+                    self.assertFalse(worker.model_runner._gr_parent_kv_budget_available)
+                    budget.return_value = native_bytes + parent_bytes + 67 * 128
+                    self.assertEqual(worker.determine_available_memory(), 67 * 128)
+                    self.assertTrue(worker.model_runner._gr_parent_kv_budget_available)
 
     def test_prefill_graph_restores_forward_after_an_exception(self) -> None:
         import torch
@@ -650,6 +798,62 @@ class ModelRunnerTest(TestCase):
                     self.assertFalse(supports_long_shared_tail(gr, config, 16, sentinel.device))
             device_name.return_value = "MLU370-X8"
             self.assertFalse(supports_long_shared_tail(gr, config, 16, sentinel.device))
+
+    def test_parent_kv_auto_admits_native_b1_and_keeps_native_fallback(self) -> None:
+        import torch
+
+        from vllm_gr.config import ConstraintMode
+        from vllm_gr.v1.worker.mlu.parent_kv import parent_kv_batch_sizes
+
+        model = SimpleNamespace(
+            max_model_len=1040,
+            dtype=torch.bfloat16,
+            quantization=None,
+            enforce_eager=True,
+            hf_config=SimpleNamespace(
+                model_type="qwen3",
+                hidden_size=2048,
+                num_hidden_layers=28,
+                num_attention_heads=16,
+                num_key_value_heads=8,
+                head_dim=128,
+                vocab_size=176384,
+            ),
+        )
+        deployment = SimpleNamespace(
+            beam_width=None,
+            candidate_width=None,
+            beam_batch_sizes=(1,),
+            prefill_graph_enabled=False,
+            mlu_paged_decode=False,
+            mlu_streaming_head=False,
+        )
+        config = SimpleNamespace(
+            model_config=model,
+            cache_config=SimpleNamespace(cache_dtype="bfloat16", enable_prefix_caching=False),
+            scheduler_config=SimpleNamespace(enable_chunked_prefill=False),
+            parallel_config=SimpleNamespace(tensor_parallel_size=1, pipeline_parallel_size=1),
+            lora_config=None,
+        )
+        gr = SimpleNamespace(
+            beam_max_width=128,
+            beam_max_decode_steps=3,
+            beam_graph_enabled=False,
+            deployment=deployment,
+            constraint=SimpleNamespace(mode=ConstraintMode.TABLE),
+        )
+        with patch.object(torch.mlu, "get_device_name", return_value="MLU580-X6"):
+            self.assertEqual(parent_kv_batch_sizes(gr, config, 16, sentinel.device), (1,))
+            with patch.object(deployment, "beam_batch_sizes", (1, 2, 4, 8)):
+                self.assertEqual(parent_kv_batch_sizes(gr, config, 16, sentinel.device), ())
+                with patch.object(deployment, "mlu_paged_decode", True):
+                    self.assertEqual(
+                        parent_kv_batch_sizes(gr, config, 16, sentinel.device), (1, 4, 8)
+                    )
+            with patch.object(config.cache_config, "enable_prefix_caching", True):
+                self.assertEqual(parent_kv_batch_sizes(gr, config, 16, sentinel.device), ())
+            with patch.object(model.hf_config, "vocab_size", 151936):
+                self.assertEqual(parent_kv_batch_sizes(gr, config, 16, sentinel.device), ())
 
     def test_long_shared_tail_uses_only_live_rows_for_full_width(self) -> None:
         import torch

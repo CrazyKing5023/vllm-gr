@@ -13,6 +13,7 @@ import numpy as np
 import torch
 from vllm.config import CUDAGraphMode
 from vllm.forward_context import BatchDescriptor, set_forward_context
+from vllm.logger import init_logger
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm_mlu.model_executor.models.sp_utils import set_sp_forward_context
 from vllm_mlu.v1.worker.gpu.model_runner import MLUModelRunner
@@ -62,6 +63,11 @@ from .native_decode import (
     supports_long_shared_tail,
     uses_native_decode,
 )
+from .parent_kv import (
+    MLUParentKVPool,
+    MLUParentKVSession,
+    parent_kv_batch_sizes,
+)
 from .prefill_graph import MLUBeamPrefillGraph
 from .streaming_head import (
     VOCAB_TILE_ELEMENTS,
@@ -75,6 +81,8 @@ if TYPE_CHECKING:
 
     from vllm_gr.v1.attention.backends.beam_attn_mlu import MLUBeamKVPool
 
+logger = init_logger(__name__)
+
 
 @dataclass(slots=True)
 class _BeamOwner:
@@ -86,6 +94,7 @@ class _BeamOwner:
     native_prompts: tuple[torch.Tensor, ...] = ()
     logits: torch.Tensor | CompactBeamScores | None = None
     terminal: bool = False
+    parent_kv: MLUParentKVSession | None = None
 
 
 class MLUGRModelRunner(MLUModelRunner):
@@ -96,6 +105,11 @@ class MLUGRModelRunner(MLUModelRunner):
     _gr_attention_execution: MLUBeamKVPool | MLUPagedBeamKVPool | MLUNativeBeamDecode | None = None
     _gr_decode_graph: MLUBeamDecodeGraph | None = None
     _gr_prefill_graph: MLUBeamPrefillGraph | None = None
+    _gr_parent_kv: MLUParentKVPool | None = None
+    _gr_parent_kv_budget_available = True
+    _gr_parent_kv_forwards = 0
+    _gr_parent_kv_rows = 0
+    _gr_parent_kv_inherited_rows = 0
     _gr_owner: _BeamOwner | None = None
     _last_gr_retirement: GRRetireMetadata | None = None
     _gr_streaming_head_stages = 0
@@ -146,6 +160,7 @@ class MLUGRModelRunner(MLUModelRunner):
                 raise RuntimeError(f"MLU Beam constraint warmup failed: {failure.message}")
 
     def initialize_kv_cache(self, *args, **kwargs) -> None:
+        self._gr_parent_kv = None
         super().initialize_kv_cache(*args, **kwargs)
         gr = GRConfig.from_vllm_config(self.vllm_config)
         if gr.beam_max_width is None:
@@ -200,6 +215,20 @@ class MLUGRModelRunner(MLUModelRunner):
             and supports_long_shared_tail(gr, self.vllm_config, block_size, self.device)
         ):
             self._gr_attention_execution.long_shared_tail_enabled = True
+        if self._gr_parent_kv_budget_available and spec.dtype == torch.bfloat16:
+            batch_sizes = parent_kv_batch_sizes(gr, self.vllm_config, block_size, self.device)
+            if batch_sizes:
+                try:
+                    self._gr_parent_kv = MLUParentKVPool(
+                        layers,
+                        batch_sizes,
+                        width=gr.beam_max_width,
+                        max_model_len=self.model_config.max_model_len,
+                    )
+                except ValueError as error:
+                    logger.info("MLU parent KV requires compatible native KV pages: %s", error)
+                except torch.OutOfMemoryError:
+                    logger.warning("MLU parent KV workspace unavailable, using native Beam Decode")
         if gr.beam_graph_enabled:
             self._gr_decode_graph = MLUBeamDecodeGraph(self.device, self._decode_hidden)
         if gr.deployment.prefill_graph_enabled:
@@ -376,6 +405,10 @@ class MLUGRModelRunner(MLUModelRunner):
         stage, state = owner.last_stage, owner.state
         if stage.kind is not GRStageKind.DECODE or stage.decode_step is None:
             raise RuntimeError("MLU GR Decode requires initialized attention and a Decode frame")
+        if self._gr_parent_kv is not None:
+            incremental = self._decode_parent_kv(owner, stage.decode_step + 1)
+            if incremental is not None:
+                return incremental
         pool = self._gr_attention_execution
         scorer = (
             self._streaming_projection(owner)
@@ -410,6 +443,56 @@ class MLUGRModelRunner(MLUModelRunner):
                 )
             else:
                 self._gr_streaming_head_fallbacks += 1
+        return logits
+
+    def _decode_parent_kv(self, owner: _BeamOwner, depth: int) -> torch.Tensor | None:
+        stage, state = owner.last_stage, owner.state
+        pool = self._gr_parent_kv
+        assert pool is not None
+        session, owner.parent_kv = owner.parent_kv, None
+        if depth == 1:
+            params = stage.beam_params
+            width = state.beam_width
+            lengths = stage.num_prompt_tokens_by_request
+            fixed_widths = (width,) * CONSTRAINT_TABLE_MAX_DECODE_STEPS
+            max_prompt_length = self.model_config.max_model_len - (
+                CONSTRAINT_TABLE_MAX_DECODE_STEPS - 1
+            )
+            if (
+                not pool.supports_batch(state.batch_size)
+                or any(not 0 < length <= max_prompt_length for length in lengths)
+                or params.max_tokens != CONSTRAINT_TABLE_MAX_DECODE_STEPS
+                or params.dynamic_beam_widths not in (None, fixed_widths)
+                or params.per_parent_beam_widths not in (None, fixed_widths)
+                or params.candidate_width not in (None, width)
+            ):
+                return None
+            session = pool.begin(owner.prompt_blocks, lengths)
+        elif depth != CONSTRAINT_TABLE_MAX_DECODE_STEPS - 1 or session is None:
+            return None
+
+        rows = state.input_ids.numel()
+        positions = session.positions(depth)
+        with (
+            session.decode(depth, state.parent_ids, state.active_mask),
+            set_forward_context(
+                None,
+                self.vllm_config,
+                num_tokens=rows,
+                cudagraph_runtime_mode=CUDAGraphMode.NONE,
+                batch_descriptor=BatchDescriptor(num_tokens=rows, uniform=True),
+                slot_mapping={},
+            ),
+            set_sp_forward_context(None, self.vllm_config, rows, clear_sp_context=True),
+        ):
+            hidden = self.model(input_ids=state.input_ids, positions=positions)
+        logits = self.model.compute_logits(hidden).contiguous()
+        self._gr_parent_kv_forwards += 1
+        self._gr_parent_kv_rows += rows
+        if depth == 1:
+            owner.parent_kv = session
+        else:
+            self._gr_parent_kv_inherited_rows += sum(state.active_counts)
         return logits
 
     def _decode_pooled_logits(self, owner: _BeamOwner) -> torch.Tensor:
@@ -477,14 +560,21 @@ class MLUGRModelRunner(MLUModelRunner):
         if not owner.terminal:
             logits, owner.logits = owner.logits, None
             if logits is None:
+                owner.parent_kv = None
                 raise RuntimeError("MLU Beam sampling has no pending logits")
-            failure = owner.state.advance(
-                logits,
-                current_backend(getattr(self, "constraint_backend", None)),
-                item_index=0,
-                execution=BeamBatchExecutionView.from_stage_metadata(stage),
-            )
+            try:
+                failure = owner.state.advance(
+                    logits,
+                    current_backend(getattr(self, "constraint_backend", None)),
+                    item_index=0,
+                    execution=BeamBatchExecutionView.from_stage_metadata(stage),
+                )
+            except Exception:
+                owner.parent_kv = None
+                raise
             owner.terminal = failure is not None or stage.is_last_stage
+            if owner.terminal:
+                owner.parent_kv = None
             if failure is not None:
                 terminal_result = BeamBatchResult(
                     owner.protocol_version, stage.session_id, None, failure
@@ -507,7 +597,12 @@ class MLUGRModelRunner(MLUModelRunner):
                     )
                 elif stage.kind is GRStageKind.DECODE:
                     pool = self._gr_attention_execution
-                    if pool is not None and not isinstance(pool, MLUNativeBeamDecode):
+                    # Incremental sessions reorder their own pages before the next forward.
+                    if (
+                        owner.parent_kv is None
+                        and pool is not None
+                        and not isinstance(pool, MLUNativeBeamDecode)
+                    ):
                         pool.reorder(owner.state.parent_ids, owner.state.active_mask)
         out = ModelRunnerOutput(
             list(request_ids),
@@ -551,6 +646,7 @@ class MLUGRModelRunner(MLUModelRunner):
         ):
             raise ValueError("Stale MLU Beam retirement identity")
         else:
+            owner.parent_kv = None
             scheduled.finished_req_ids.update(owner.last_stage.request_ids)
             self.finish_requests(scheduled)
             self.free_states(scheduled)
@@ -586,9 +682,18 @@ class MLUGRModelRunner(MLUModelRunner):
             "max_tile_columns": self._gr_streaming_head_max_tile_columns,
         }
 
+    def gr_parent_kv_status(self) -> dict[str, bool | int]:
+        return {
+            "enabled": self._gr_parent_kv is not None,
+            "decode_forwards": self._gr_parent_kv_forwards,
+            "model_rows": self._gr_parent_kv_rows,
+            "inherited_parent_rows": self._gr_parent_kv_inherited_rows,
+        }
+
     def shutdown(self) -> None:
         self._gr_ready = False
         self._gr_owner = None
+        self._gr_parent_kv = None
         prefill, self._gr_prefill_graph = self._gr_prefill_graph, None
         decode, self._gr_decode_graph = self._gr_decode_graph, None
         try:

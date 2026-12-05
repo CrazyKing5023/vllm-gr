@@ -85,16 +85,25 @@ def supports_long_shared_tail(
     device: torch.device,
 ) -> bool:
     """Admit the qualified MLU580 OneRec BF16 long-Decode geometry."""
-    if gr.beam_max_width != 128 or block_size != 16:
+    return (
+        gr.deployment.mlu_paged_decode
+        and gr.beam_max_width == 128
+        and config.model_config.max_model_len >= _LONG_TAIL_MAX_LENGTH
+        and supports_onerec_bf16_decode(gr, config, block_size, device)
+    )
+
+
+def supports_onerec_bf16_decode(
+    gr: GRConfig, config: VllmConfig, block_size: int, device: torch.device
+) -> bool:
+    """Check the device and model geometry shared by OneRec Decode paths."""
+    if block_size != 16:
         return False
     model = config.model_config
-    if model.max_model_len < _LONG_TAIL_MAX_LENGTH:
-        return False
     hf = model.hf_config
     parallel = config.parallel_config
     return (
-        gr.deployment.mlu_paged_decode
-        and not gr.deployment.mlu_streaming_head
+        not gr.deployment.mlu_streaming_head
         and not gr.beam_graph_enabled
         and config.cache_config.cache_dtype in ("auto", "bfloat16")
         and config.lora_config is None

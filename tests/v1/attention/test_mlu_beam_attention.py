@@ -49,6 +49,115 @@ class TestMLUBeamAttention(unittest.TestCase):
             with self.subTest(prompt_length=prompt_length):
                 self._check_two_decode_stages(prompt_length)
 
+    @torch.inference_mode()
+    def test_parent_kv_reorders_duplicate_parents_within_each_request(self) -> None:
+        from vllm_gr.v1.attention.backends.beam_attn_mlu import _ACTIVE_DECODE
+        from vllm_gr.v1.worker.mlu.parent_kv import MLUParentKVPool
+
+        device = torch.device("mlu")
+        batch, width, prompt_pages = 4, 128, 64
+        page_ids = torch.arange(batch * prompt_pages, dtype=torch.int32, device=device)
+        key = page_ids.to(torch.bfloat16).view(-1, 1, 1, 1).expand(-1, 1, 16, 8).contiguous()
+        value = -key
+        blocks = tuple(page_ids[item::batch].contiguous() for item in range(batch))
+        with patch(
+            "vllm_gr.v1.worker.mlu.parent_kv._native_prefix_caches",
+            return_value={"layer": (key, value)},
+        ):
+            pool = MLUParentKVPool({}, (1, batch), width=width, max_model_len=1026)
+        session = pool.begin(blocks, (1024,) * batch)
+        rows = batch * width
+        parent_ids = (
+            torch.arange(rows, dtype=torch.int32, device=device).view(batch, width) // 2
+        ).remainder(width)
+        parent_slots = session.pages[:, :, batch * prompt_pages :, :, 0]
+        parent_slots.copy_(torch.arange(rows, device=device).view(1, 1, rows, 1, 1) % 251)
+        original = parent_slots.clone()
+        active_rows = torch.ones(rows, dtype=torch.bool, device=device)
+        with session.decode(2, parent_ids.flatten(), active_rows):
+            active = _ACTIVE_DECODE.get()
+            self.assertIsNotNone(active)
+            actual_prefix = session.pages[0, 0, : batch * prompt_pages]
+            order = torch.cat(blocks).long()
+            self.assertTrue(torch.equal(actual_prefix, key.index_select(0, order)))
+            offsets = torch.arange(batch, device=device)[:, None] * width
+            expected = original.index_select(2, (parent_ids + offsets).flatten())
+            self.assertTrue(torch.equal(parent_slots, expected))
+        self.assertIsNone(_ACTIVE_DECODE.get())
+        smaller = pool.begin((blocks[-1],), (1024,))
+        self.assertTrue(torch.equal(smaller.pages[0, 1, :prompt_pages], value[blocks[-1].long()]))
+
+    @torch.inference_mode()
+    def test_parent_kv_preserves_ragged_prefix_and_reorders_across_page_boundary(self) -> None:
+        from vllm_gr.v1.attention.backends.beam_attn_mlu import (
+            MLUParentKVDecodeContext,
+            _ACTIVE_DECODE,
+        )
+        from vllm_gr.v1.worker.mlu.parent_kv import MLUParentKVPool
+
+        device = torch.device("mlu")
+        width, page_size = 4, 16
+        lengths = (1, 15, 16, 31)
+        block_ids = ((4,), (1,), (3,), (0, 2))
+        blocks = tuple(torch.tensor(ids, dtype=torch.int32, device=device) for ids in block_ids)
+        key = torch.arange(5 * page_size, device=device, dtype=torch.float32).to(torch.bfloat16)
+        key = key.view(5, 1, page_size, 1).expand(-1, 1, -1, 8).contiguous()
+        value = -key
+        with patch(
+            "vllm_gr.v1.worker.mlu.parent_kv._native_prefix_caches",
+            return_value={"layer": (key, value)},
+        ):
+            pool = MLUParentKVPool({}, (4,), width=width, max_model_len=33)
+        session = pool.begin(blocks, lengths)
+        parents = (1, 0, 0, 3) * len(lengths)
+        parent_ids = torch.tensor(parents, dtype=torch.int32, device=device)
+        active_rows = torch.ones(len(parents), dtype=torch.bool, device=device)
+        key_cache, value_cache = session.pages[0].unbind(0)
+        stage_slots = []
+        for depth in (1, 2):
+            with session.decode(depth, parent_ids, active_rows):
+                geometry = _ACTIVE_DECODE.get()
+                assert isinstance(geometry, MLUParentKVDecodeContext)
+                self.assertEqual(
+                    session.positions(depth).tolist(),
+                    [length + depth - 1 for length in lengths for _ in range(width)],
+                )
+                self.assertEqual(
+                    geometry.context_lengths.tolist(),
+                    [length + depth for length in lengths for _ in range(width)],
+                )
+                slots = geometry.private_slots.tolist()
+                stage_slots.append(slots)
+                for row, slot in enumerate(slots):
+                    page, offset = divmod(slot, page_size)
+                    key_cache[page, :, offset].fill_(80 + row + 16 * depth)
+                    value_cache[page, :, offset].fill_(-80 - row - 16 * depth)
+        self.assertIsNone(_ACTIVE_DECODE.get())
+
+        block_tables = session.geometry.block_tables.tolist()
+        for request, (prompt_length, prompt_pages) in enumerate(
+            zip(lengths, block_ids, strict=True)
+        ):
+            prefix = [
+                page * page_size + slot for page in prompt_pages for slot in range(page_size)
+            ][:prompt_length]
+            for beam in range(width):
+                row = request * width + beam
+                inherited = 96 + request * width + parents[row]
+                expected = [*prefix, inherited, 112 + row]
+                logical_pages = block_tables[row][: (len(expected) + page_size - 1) // page_size]
+                indices = torch.tensor(logical_pages, device=device)
+                actual = key_cache.index_select(0, indices)[:, 0, :, 0].flatten()[: len(expected)]
+                actual_value = value_cache.index_select(0, indices)[:, 0, :, 0].flatten()[
+                    : len(expected)
+                ]
+                self.assertEqual(actual.tolist(), expected)
+                self.assertEqual(actual_value.tolist(), [-value for value in expected])
+                self.assertEqual(
+                    stage_slots[0][row] // page_size != stage_slots[1][row] // page_size,
+                    prompt_length % page_size == page_size - 1,
+                )
+
     def test_short_wide_batch_preserves_native_dense_geometry(self) -> None:
         from vllm_gr.v1.worker.mlu.native_decode import MLUBatchedNativeBeamDecode
 
