@@ -184,6 +184,99 @@ class TestMLUBeamAttention(unittest.TestCase):
             self.assertTrue(torch.equal(keys, expected))
             self.assertTrue(torch.equal(values, -expected))
 
+    @torch.inference_mode()
+    def test_grouped_parent_kv_matches_dense_ragged_and_keeps_native_pages(self) -> None:
+        from vllm_mlu import mlu_config
+        from vllm_gr.v1.attention.backends.beam_attn_mlu import (
+            MLUBeamAttentionImpl,
+            _supports_mlu_short_suffix,
+        )
+        from vllm_gr.v1.worker.mlu.parent_kv import MLUGroupedParentKVSession, MLUParentKVPool
+
+        device = torch.device("mlu")
+        width = 128
+        lengths = (1, 15, 16, 31)
+        blocks = ((4,), (1,), (3,), (0, 2))
+        positions = [torch.tensor(row, dtype=torch.int32, device=device) for row in blocks]
+        gen = torch.Generator().manual_seed(43)
+
+        def random_bf16(*shape):
+            return torch.randn(shape, generator=gen).to(torch.bfloat16)
+
+        native = random_bf16(5, _KV_HEADS, _BLOCK_SIZE, 2 * _HEAD_SIZE)
+        cache = native.to(device)
+        with patch.object(mlu_config, "_MLU_CONFIG", mlu_config.MluConfig()):
+            impl = MLUBeamAttentionImpl(
+                num_heads=_QUERY_HEADS,
+                head_size=_HEAD_SIZE,
+                scale=_SCALE,
+                num_kv_heads=_KV_HEADS,
+                alibi_slopes=None,
+                sliding_window=None,
+                kv_cache_dtype="auto",
+            )
+        layer = SimpleNamespace(layer_name="grouped", impl=impl, kv_cache=cache)
+        native_kv = tuple(view.cpu() for view in impl.get_beam_prefix_cache(layer))
+        pool = MLUParentKVPool(
+            {layer.layer_name: layer},
+            (4,),
+            width=width,
+            max_model_len=33,
+            group_prompt_attention=True,
+        )
+        session = pool.begin(tuple(positions), lengths)
+        self.assertIsInstance(session, MLUGroupedParentKVSession)
+        rows = len(lengths) * width
+        parents = torch.arange(width).div(2, rounding_mode="floor").repeat(len(lengths))
+        active = torch.ones(rows, dtype=torch.bool)
+        active[width - 1 :: width] = False
+        parent_ids = parents.masked_fill(~active, -1).to(device=device, dtype=torch.int32)
+        active_device = active.to(device)
+        first = None
+        first_slots = None
+        for depth in (1, 2):
+            q = random_bf16(rows, _QUERY_HEADS, _HEAD_SIZE)
+            k = random_bf16(rows, _KV_HEADS, _HEAD_SIZE)
+            v = random_bf16(rows, _KV_HEADS, _HEAD_SIZE)
+            query, key, value = (t.to(device) for t in (q, k, v))
+            with session.decode(depth, parent_ids, active_device):
+                out = impl.forward(
+                    layer, query, key, value, cache, None, output=torch.empty_like(query)
+                )
+            actual = out.cpu().float()
+            for i, (prompt, length) in enumerate(zip(blocks, lengths, strict=True)):
+                start = i * width
+                row = slice(start, start + width)
+                parts = []
+                for side, current in enumerate((k, v)):
+                    prefix = native_kv[side][list(prompt)].transpose(1, 2).flatten(0, 1)[:length]
+                    all_tokens = [prefix.expand(width, -1, -1, -1)]
+                    if depth == 2:
+                        all_tokens.append(first[side][start + parents[row]].unsqueeze(1))
+                    all_tokens.append(current[row].unsqueeze(1))
+                    parts.append(torch.cat(all_tokens, dim=1))
+                expected = _dense_attention(q[row], *parts)
+                expected.masked_fill_(~active[row, None, None], 0)
+                torch.testing.assert_close(
+                    actual[row],
+                    expected,
+                    atol=0.02,
+                    rtol=0,
+                    msg=lambda msg: f"depth {depth}, request {i}: {msg}",
+                )
+                torch.testing.assert_close(
+                    actual[row][~active[row]],
+                    torch.zeros_like(actual[row][~active[row]]),
+                    atol=0,
+                    rtol=0,
+                )
+            first = (k, v)
+            if depth == 1 and _supports_mlu_short_suffix(_HEAD_SIZE):
+                first_slots = session.suffix_kv[:, :, :, 0].clone()
+        if first_slots is not None:
+            torch.testing.assert_close(session.suffix_kv[:, :, :, 0], first_slots, atol=0, rtol=0)
+        torch.testing.assert_close(cache.cpu(), native, atol=0, rtol=0)
+
     def test_short_wide_batch_preserves_native_dense_geometry(self) -> None:
         from vllm_gr.v1.worker.mlu.native_decode import MLUBatchedNativeBeamDecode
 

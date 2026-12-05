@@ -64,6 +64,7 @@ from .native_decode import (
     uses_native_decode,
 )
 from .parent_kv import (
+    MLUGroupedParentKVSession,
     MLUParentKVPool,
     MLUParentKVSession,
     parent_kv_batch_sizes,
@@ -94,7 +95,7 @@ class _BeamOwner:
     native_prompts: tuple[torch.Tensor, ...] = ()
     logits: torch.Tensor | CompactBeamScores | None = None
     terminal: bool = False
-    parent_kv: MLUParentKVSession | None = None
+    parent_kv: MLUParentKVSession | MLUGroupedParentKVSession | None = None
 
 
 class MLUGRModelRunner(MLUModelRunner):
@@ -224,6 +225,7 @@ class MLUGRModelRunner(MLUModelRunner):
                         batch_sizes,
                         width=gr.beam_max_width,
                         max_model_len=self.model_config.max_model_len,
+                        group_prompt_attention=True,
                     )
                 except ValueError as error:
                     logger.info("MLU parent KV requires compatible native KV pages: %s", error)

@@ -9,6 +9,8 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import cache
+from importlib.util import find_spec
 from typing import TYPE_CHECKING
 
 import torch
@@ -32,6 +34,19 @@ _MAX_SUFFIX_LENGTH = CONSTRAINT_TABLE_MAX_DECODE_STEPS - 1
 _PRIVATE_TAIL_PROMPT_LENGTH = 32
 _MAX_PRIVATE_TAIL_LENGTH = _PRIVATE_TAIL_PROMPT_LENGTH + _MAX_SUFFIX_LENGTH
 _PRIVATE_PAGES_PER_BEAM = 2
+
+
+@cache
+def _has_mlu_triton() -> bool:
+    if find_spec("triton") is None:
+        return False
+    from triton.backends import backends
+
+    return "mlu" in backends
+
+
+def _supports_mlu_short_suffix(head_size: int) -> bool:
+    return head_size == 128 and _has_mlu_triton()
 
 
 @dataclass
@@ -82,6 +97,23 @@ class MLUParentKVDecodeContext:
     private_slots: torch.Tensor
     active_rows: torch.Tensor
     kv_length: int
+
+
+@dataclass(frozen=True, slots=True)
+class MLUGroupedParentKVDecodeContext:
+    native_kv: Mapping[str, tuple[torch.Tensor, torch.Tensor]]
+    layer_indices: Mapping[str, int]
+    suffix_kv: torch.Tensor
+    prefix_tables: torch.Tensor
+    prefix_query_offsets: torch.Tensor
+    prefix_kv_offsets: torch.Tensor
+    query_offsets: torch.Tensor
+    suffix_kv_offsets: torch.Tensor
+    active_rows: torch.Tensor
+    width: int
+    max_prompt_length: int
+    depth: int
+    parent_ids: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -154,6 +186,7 @@ _DecodeFrame = (
     _DecodeContext
     | _PagedDecodeContext
     | MLUParentKVDecodeContext
+    | MLUGroupedParentKVDecodeContext
     | _PagedSuffixContext
     | _PackedSuffixContext
     | _LongPagedTailContext
@@ -1128,6 +1161,8 @@ class MLUBeamAttentionImpl(TMOFlashAttentionImpl):
         kv_offsets: torch.Tensor,
         kv_length: int,
         block_tables: torch.Tensor | None = None,
+        *,
+        max_query_length: int = 1,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         result, lse = _mlu_ops.flash_attention(
             q=query,
@@ -1138,7 +1173,7 @@ class MLUBeamAttentionImpl(TMOFlashAttentionImpl):
             cu_seq_lens_kv=kv_offsets,
             alibi_slope=None,
             attn_bias=None,
-            max_seq_len_q=1,
+            max_seq_len_q=max_query_length,
             max_seq_len_kv=kv_length,
             softmax_scale=self.scale,
             is_causal=False,
@@ -1185,6 +1220,10 @@ class MLUBeamAttentionImpl(TMOFlashAttentionImpl):
                 output_block_scale=output_block_scale,
                 kwargs=kwargs if kwargs is not None else {},
             )
+        if isinstance(decode, MLUGroupedParentKVDecodeContext):
+            if output_scale is not None or output_block_scale is not None:
+                raise ValueError("MLU grouped parent KV Decode requires unquantized output")
+            return self._forward_grouped_parent_kv(decode, layer, query, key, value, output)
         if isinstance(decode, MLUParentKVDecodeContext):
             if output_scale is not None or output_block_scale is not None:
                 raise ValueError("MLU parent KV Decode requires unquantized output")
@@ -1273,6 +1312,89 @@ class MLUBeamAttentionImpl(TMOFlashAttentionImpl):
             + suffix_output.float() * (suffix_lse - total_lse).exp()
         )
         output.copy_(merged.masked_fill_(~active, 0))
+        return output
+
+    def _forward_grouped_parent_kv(
+        self,
+        decode: MLUGroupedParentKVDecodeContext,
+        layer: Attention,
+        query: torch.Tensor,
+        key: torch.Tensor | None,
+        value: torch.Tensor | None,
+        output: torch.Tensor | None,
+    ) -> torch.Tensor:
+        rows = decode.active_rows.numel()
+        if (
+            output is None
+            or key is None
+            or value is None
+            or query.dtype != torch.bfloat16
+            or query.dtype != key.dtype
+            or query.dtype != value.dtype
+            or query.shape != (rows, self.num_heads, self.head_size)
+            or output.shape != query.shape
+            or key.shape != (rows, self.num_kv_heads, self.head_size)
+            or value.shape != key.shape
+        ):
+            raise RuntimeError("Unexpected MLU grouped parent KV Decode inputs")
+
+        name = layer.layer_name
+        prefix_k, prefix_v = decode.native_kv[name]
+        query = query.contiguous()
+        prefix, prefix_lse = self._attend(
+            query,
+            prefix_k,
+            prefix_v,
+            output,
+            decode.prefix_query_offsets,
+            decode.prefix_kv_offsets,
+            decode.max_prompt_length,
+            decode.prefix_tables,
+            max_query_length=decode.width,
+        )
+
+        suffix_k, suffix_v = decode.suffix_kv[decode.layer_indices[name]].unbind(0)
+        depth = decode.depth
+        if _supports_mlu_short_suffix(self.head_size):
+            from .beam_short_suffix_mlu import merge_mlu_short_suffix
+
+            merge_mlu_short_suffix(
+                output,
+                query,
+                key,
+                value,
+                prefix,
+                prefix_lse,
+                suffix_k,
+                suffix_v,
+                decode.active_rows,
+                self.scale,
+                depth,
+                parent_ids=decode.parent_ids,
+                beam_width=decode.width,
+            )
+            return output
+        suffix_k[:, depth - 1].copy_(key)
+        suffix_v[:, depth - 1].copy_(value)
+        if depth == 1:
+            packed_key, packed_value = key.contiguous(), value.contiguous()
+        else:
+            packed_key, packed_value = suffix_k.flatten(0, 1), suffix_v.flatten(0, 1)
+        suffix, suffix_lse = self._attend(
+            query,
+            packed_key,
+            packed_value,
+            torch.empty_like(output),
+            decode.query_offsets,
+            decode.suffix_kv_offsets,
+            depth,
+        )
+        total_lse = torch.logaddexp(prefix_lse, suffix_lse)
+        merged = (
+            prefix.float() * (prefix_lse - total_lse).exp()
+            + suffix.float() * (suffix_lse - total_lse).exp()
+        )
+        output.copy_(merged.masked_fill_(~decode.active_rows[:, None, None], 0))
         return output
 
     def _forward_parent_kv(

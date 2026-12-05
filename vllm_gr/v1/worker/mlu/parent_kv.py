@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import accumulate
 from typing import TYPE_CHECKING
 
 import torch
@@ -17,9 +18,11 @@ from vllm_gr.config.models import (
     configured_constraint_mode,
 )
 from vllm_gr.v1.attention.backends.beam_attn_mlu import (
+    MLUGroupedParentKVDecodeContext,
     MLUParentKVDecodeContext,
     _activate_decode,
     _native_prefix_caches,
+    _supports_mlu_short_suffix,
 )
 
 from .native_decode import supports_onerec_bf16_decode
@@ -161,6 +164,54 @@ class MLUParentKVSession:
         )
 
 
+@dataclass(slots=True)
+class MLUGroupedParentKVSession:
+    native_kv: Mapping[str, tuple[torch.Tensor, torch.Tensor]]
+    layer_indices: Mapping[str, int]
+    suffix_kv: torch.Tensor
+    gathered_parents: torch.Tensor
+    prefix_tables: torch.Tensor
+    prefix_query_offsets: torch.Tensor
+    prefix_kv_offsets: torch.Tensor
+    query_offsets: torch.Tensor
+    prompt_positions: torch.Tensor
+    width: int
+    max_prompt_length: int
+
+    def positions(self, depth: int) -> torch.Tensor:
+        return self.prompt_positions + (depth - 1)
+
+    def decode(
+        self, depth: int, parent_ids: torch.Tensor, active_rows: torch.Tensor
+    ) -> AbstractContextManager[None]:
+        fused = _supports_mlu_short_suffix(self.suffix_kv.shape[-1])
+        if depth == _DECODE_STEPS and not fused:
+            first_tokens = self.suffix_kv[:, :, :, 0]
+            local = torch.where(active_rows, parent_ids, 0).view(-1, self.width)
+            global_rows = (local + self.prefix_query_offsets[:-1, None]).flatten().long()
+            torch.index_select(first_tokens, 2, global_rows, out=self.gathered_parents)
+            first_tokens.copy_(self.gathered_parents)
+        return _activate_decode(
+            MLUGroupedParentKVDecodeContext(
+                native_kv=self.native_kv,
+                layer_indices=self.layer_indices,
+                suffix_kv=self.suffix_kv,
+                prefix_tables=self.prefix_tables,
+                prefix_query_offsets=self.prefix_query_offsets,
+                prefix_kv_offsets=self.prefix_kv_offsets,
+                query_offsets=self.query_offsets,
+                suffix_kv_offsets=(
+                    self.query_offsets if fused or depth == 1 else self.query_offsets * depth
+                ),
+                active_rows=active_rows,
+                width=self.width,
+                max_prompt_length=self.max_prompt_length,
+                depth=depth,
+                parent_ids=parent_ids if fused and depth == _DECODE_STEPS else None,
+            )
+        )
+
+
 class MLUParentKVPool:
     """Own shared Prefill pages and private suffix pages in one vendor KV pool."""
 
@@ -202,8 +253,14 @@ class MLUParentKVPool:
         *,
         width: int,
         max_model_len: int,
+        group_prompt_attention: bool = False,
     ) -> None:
         self._native_kv = _native_prefix_caches(layers, width)
+        self._group_prompt_attention = (
+            group_prompt_attention
+            and width == 128
+            and callable(getattr(_mlu_ops, "flash_attention", None))
+        )
         self._layer_indices = {name: index for index, name in enumerate(self._native_kv)}
         sample = next(iter(self._native_kv.values()))[0]
         _, heads, block_size, head_size = sample.shape
@@ -290,15 +347,51 @@ class MLUParentKVPool:
     def supports_batch(self, batch: int) -> bool:
         return batch in self._batch_sizes
 
+    def _begin_grouped(
+        self, prompt_blocks: tuple[torch.Tensor, ...], lengths: tuple[int, ...]
+    ) -> MLUGroupedParentKVSession:
+        rows = len(lengths) * self._width
+        opts = {"device": self._pages.device, "dtype": torch.int32}
+        max_prompt = max(lengths)
+        max_blocks = (max_prompt + _PAGE_SIZE - 1) // _PAGE_SIZE
+        prefix_tables = torch.zeros((len(lengths), max_blocks), **opts)
+        for row, (block_ids, length) in enumerate(zip(prompt_blocks, lengths, strict=True)):
+            count = (length + _PAGE_SIZE - 1) // _PAGE_SIZE
+            if block_ids.numel() != count:
+                raise RuntimeError("MLU grouped parent KV Decode needs every native Prefill page")
+            prefix_tables[row, :count].copy_(block_ids)
+
+        # The native Prompt pages are read-only during Decode. Reuse the existing
+        # workspace and parent gather buffer for just the two private tokens.
+        layers, _, _, heads, _, dim = self._pages.shape
+        suffix_size = layers * 2 * rows * _DECODE_STEPS * heads * dim
+        suffix = self._pages.view(-1)[:suffix_size].view(layers, 2, rows, _DECODE_STEPS, heads, dim)
+        gathered = self._gather[: suffix_size // _DECODE_STEPS].view(layers, 2, rows, heads, dim)
+        return MLUGroupedParentKVSession(
+            native_kv=self._native_kv,
+            layer_indices=self._layer_indices,
+            suffix_kv=suffix,
+            gathered_parents=gathered,
+            prefix_tables=prefix_tables,
+            prefix_query_offsets=torch.arange(0, rows + 1, self._width, **opts),
+            prefix_kv_offsets=torch.tensor((0, *accumulate(lengths)), **opts),
+            query_offsets=torch.arange(rows + 1, **opts),
+            prompt_positions=torch.tensor(lengths, **opts).repeat_interleave(self._width),
+            width=self._width,
+            max_prompt_length=max_prompt,
+        )
+
     def begin(
         self, prompt_blocks: tuple[torch.Tensor, ...], lengths: tuple[int, ...]
-    ) -> MLUParentKVSession:
+    ) -> MLUParentKVSession | MLUGroupedParentKVSession:
         if (
             not self.supports_batch(len(lengths))
             or len(prompt_blocks) != len(lengths)
             or any(not 0 < length <= self._max_prompt for length in lengths)
         ):
             raise ValueError("MLU parent KV Decode received invalid prompt geometry")
+        if self._group_prompt_attention:
+            return self._begin_grouped(prompt_blocks, lengths)
         geometry = self._reference_geometries.get(lengths)
         if geometry is None:
             geometry = self._make_geometry(lengths)
