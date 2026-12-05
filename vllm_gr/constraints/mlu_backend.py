@@ -15,7 +15,7 @@ from vllm_gr.constraints.backend import (
     build_constraint_output,
     validate_select_inputs,
 )
-from vllm_gr.constraints.scoring import score_selected_tokens
+from vllm_gr.constraints.scoring import score_selected_tokens, score_unscaled_selected_tokens
 from vllm_gr.constraints.table import ConstraintTable, validate_constraint_table
 
 
@@ -64,6 +64,8 @@ class MLUConstraintBackend:
         self,
         tensors: dict[str, torch.Tensor],
         metadata: ConstraintMetadata,
+        *,
+        compact_single_child: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         prefixes = metadata.prefix_token_ids
         table = self._info.table_metadata
@@ -100,6 +102,10 @@ class MLUConstraintBackend:
                 pair_keys = tensors["prefix1_pair_keys"]
                 positions = torch.searchsorted(pair_keys, keys).clamp_max(pair_keys.numel() - 1)
                 has_prefix = has_prefix & (pair_keys.index_select(0, positions) == keys)
+                if compact_single_child:
+                    # Each stored pair owns exactly one child in this validated table.
+                    children = tensors["prefix2_values"].index_select(0, positions)
+                    return children[:, None], has_prefix[:, None]
                 offsets = tensors["prefix2_value_offsets"]
                 values = tensors["prefix2_values"]
                 max_degree = table.max_prefix2_degree
@@ -131,6 +137,36 @@ class MLUConstraintBackend:
     ) -> ConstraintOutput:
         """Select for a Beam whose Trie selector was checked by EngineCore."""
         return self._select(logits, metadata, check_trie_id_range=False)
+
+    @torch.no_grad()
+    def select_single_child_admitted(
+        self, logits: torch.Tensor, metadata: ConstraintMetadata, *, unscaled: bool = False
+    ) -> tuple[ConstraintOutput, torch.Tensor] | None:
+        """Select one terminal child per row when the admitted table permits it.
+
+        The worker may pass `unscaled` when request temperatures are all zero or one.
+        In that case the full-window normalizer also identifies poisoned rows.
+        """
+        tensors = self._tensors
+        if tensors is None:
+            raise RuntimeError("MLU constraint backend is closed")
+        if metadata.current_step != 2 or self._info.table_metadata.max_prefix2_degree != 1:
+            return None
+        if logits.device != self._device:
+            raise ValueError(f"logits must be on {self._device}, got {logits.device}")
+        validate_select_inputs(logits, metadata, self._info, check_trie_id_range=False)
+
+        token_ids, valid_mask = self._candidates(tensors, metadata, compact_single_child=True)
+        token_ids = token_ids.masked_fill(~valid_mask, 0)
+        if unscaled:
+            logprobs, invalid_rows = score_unscaled_selected_tokens(logits, token_ids, valid_mask)
+        else:
+            logprobs = score_selected_tokens(logits, token_ids, valid_mask, metadata.temperatures)
+            invalid_rows = (logits.isnan() | logits.isposinf()).any(dim=1)
+        candidates = build_constraint_output(
+            token_ids, logprobs, valid_mask, logits=logits, top_k=1
+        )
+        return candidates, invalid_rows
 
     @torch.no_grad()
     def _select(

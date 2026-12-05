@@ -28,7 +28,12 @@ from vllm_gr.constraints.mlu_backend import MLUConstraintBackend
 from vllm_gr.constraints.versioned_table import current_backend
 from vllm_gr.platforms import fence_attention_selection_cache
 from vllm_gr.v1.attention.backends.beam_attn_mlu import MLUPagedBeamKVPool
-from vllm_gr.v1.beam.batch_contracts import BeamBatchOutput, BeamBatchResult, BeamRequestOutput
+from vllm_gr.v1.beam.batch_contracts import (
+    BeamBatchFailure,
+    BeamBatchOutput,
+    BeamBatchResult,
+    BeamRequestOutput,
+)
 from vllm_gr.v1.beam.dispatch import (
     GR_RETIRE_OUTPUT_ATTR,
     GR_RETIRE_RESULT_ATTR,
@@ -573,15 +578,18 @@ class MLUGRModelRunner(MLUModelRunner):
                 owner.parent_kv = None
                 raise RuntimeError("MLU Beam sampling has no pending logits")
             try:
-                failure = owner.state.advance(
-                    logits,
-                    current_backend(getattr(self, "constraint_backend", None)),
-                    item_index=0,
-                    execution=BeamBatchExecutionView.from_stage_metadata(stage),
-                )
+                backend = current_backend(getattr(self, "constraint_backend", None))
+                execution = BeamBatchExecutionView.from_stage_metadata(stage)
+                if stage.is_last_stage:
+                    result = owner.state.finish(
+                        logits, backend, stage.output_options, item_index=0, execution=execution
+                    )
+                else:
+                    result = owner.state.advance(logits, backend, item_index=0, execution=execution)
             except Exception:
                 owner.parent_kv = None
                 raise
+            failure = result if isinstance(result, BeamBatchFailure) else None
             owner.terminal = failure is not None or stage.is_last_stage
             if owner.terminal:
                 owner.parent_kv = None
@@ -591,15 +599,13 @@ class MLUGRModelRunner(MLUModelRunner):
                 )
             else:
                 produced = 1
-                if stage.is_last_stage:
+                if result is not None:
                     output = BeamBatchOutput(
                         tuple(
-                            BeamRequestOutput(
-                                index,
-                                request_id,
-                                owner.state.final_sequences(stage.output_options, item_index=index),
+                            BeamRequestOutput(index, request_id, sequences)
+                            for index, (request_id, sequences) in enumerate(
+                                zip(request_ids, result, strict=True)
                             )
-                            for index, request_id in enumerate(request_ids)
                         )
                     )
                     terminal_result = BeamBatchResult(

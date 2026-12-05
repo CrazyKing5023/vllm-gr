@@ -190,6 +190,58 @@ class TestMLUConstraintBackend(unittest.TestCase):
                     self._metadata([[-1, -1, -1]] * 3, temperatures, 0, 3, invalid_ids),
                 )
 
+    def test_compact_terminal_children_match_wide_scoring(self) -> None:
+        tokenizer = SimpleNamespace(convert_tokens_to_ids=lambda tokens: list(map(int, tokens)))
+        compiler = ConstraintTableArtifactCompiler(
+            tokenizer, 8, tokenizer_digest="sha256:" + "0" * 64
+        )
+        table = compiler.compile_tries(
+            [
+                compile_relations_json([["1", "2", "4"], ["1", "3", "7"]]),
+                compile_relations_json([["1", "2", "5"]]),
+            ]
+        )
+        backend = MLUConstraintBackend(table, device=self.device, max_rows=4, max_top_k=3)
+        self.addCleanup(backend.close)
+        logits = torch.arange(8, dtype=torch.bfloat16).repeat(4, 1)
+        logits[0, 7] = 20  # Illegal for this pair, but included in the denominator.
+        logits[1, 7] = float("nan")
+        logits[2, 0] = float("inf")
+        logits[3, :] = float("-inf")
+        logits = logits.to(self.device)
+        prefixes = [[1, 2, -1], [1, 2, -1], [1, 3, -1], [1, 2, -1]]
+        trie_ids = [0, 1, 1, 0]
+        forbidden = AssertionError("compact selection synchronized or copied to host")
+
+        for temperatures, unscaled in (([0.0, 1.0, 0.0, 1.0], True), ([0.5, 2.0, 1.0, 0.0], False)):
+            with self.subTest(temperatures=temperatures):
+                metadata = self._metadata(prefixes, torch.tensor(temperatures), 2, 3, trie_ids)
+                wide = backend.select_admitted(logits, metadata)
+                with (
+                    patch.object(torch.Tensor, "cpu", side_effect=forbidden),
+                    patch.object(torch.Tensor, "item", side_effect=forbidden),
+                    patch.object(torch.Tensor, "__bool__", side_effect=forbidden),
+                ):
+                    result = backend.select_single_child_admitted(
+                        logits, metadata, unscaled=unscaled
+                    )
+                assert result is not None
+                compact, invalid_rows = result
+                torch.testing.assert_close(compact.token_ids, wide.token_ids[:, :1])
+                torch.testing.assert_close(compact.valid_mask, wide.valid_mask[:, :1])
+                torch.testing.assert_close(
+                    compact.logprobs, wide.logprobs[:, :1], rtol=0, atol=0, equal_nan=True
+                )
+                torch.testing.assert_close(
+                    invalid_rows.cpu(), torch.tensor([False, True, True, False])
+                )
+
+        metadata = self._metadata(prefixes, torch.ones(1), 1, 3, trie_ids)
+        self.assertIsNone(backend.select_single_child_admitted(logits, metadata))
+        metadata = self._metadata([[0, 2, -1]], torch.ones(1), 2, 1)
+        wide_catalog_logits = torch.zeros((1, _VOCAB_SIZE), device=self.device)
+        self.assertIsNone(self.backend.select_single_child_admitted(wide_catalog_logits, metadata))
+
     def test_step_one_sparse_invalid_and_missing_prefixes(self) -> None:
         prefixes = [[token, -1, -1] for token in (0, 1, _HIGH_TOKEN, 3, -1, _VOCAB_SIZE)]
         logits = torch.zeros(len(prefixes), _VOCAB_SIZE)

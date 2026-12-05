@@ -246,6 +246,90 @@ class TestMLUBeamState(unittest.TestCase):
                         state.final_sequences(options),
                     )
 
+    def test_finish_matches_ranked_sequences_and_requested_fields(self) -> None:
+        state, reference = (
+            MLUBeamState(
+                device=torch.device("cpu"), beam_width=_WIDTH, temperature=0.0, batch_size=2
+            )
+            for _ in range(2)
+        )
+        for entries in (
+            [[(10, -0.125), (20, -0.25)], [(30, -0.25)]],
+            [[(11, -0.125)], [(21, -0.25)], [], [], [(31, -0.125), (32, -0.5)], [], [], []],
+        ):
+            self.backend.select.return_value = _candidates(entries)
+            logits = torch.zeros(len(entries), 512)
+            for beam_state in (state, reference):
+                self.assertIsNone(beam_state.advance(logits, self.backend, item_index=0))
+        self.backend.select.return_value = _candidates(
+            [[(111, -0.375), (112, -0.375)], [(211, -0.125)], [], [], [(311, -0.15625)], [], [], []]
+        )
+        logits = torch.zeros(2 * _WIDTH, 512)
+        self.assertIsNone(reference.advance(logits, self.backend, item_index=0))
+
+        for limit in (1, _WIDTH):
+            for scores, parents in ((False, False), (False, True), (True, False), (True, True)):
+                with self.subTest(limit=limit, scores=scores, parents=parents):
+                    options = BeamOutputOptions(limit, False, scores, parents)
+                    expected = tuple(
+                        reference.final_sequences(options, item_index=i) for i in range(2)
+                    )
+                    actual = state.finish(logits, self.backend, options, item_index=0)
+                    self.assertEqual(actual, expected)
+
+        options = BeamOutputOptions(_WIDTH, False, True, True)
+        result = state.finish(logits, self.backend, options, item_index=0)
+        assert not isinstance(result, BeamBatchFailure)
+        self.assertEqual(
+            [seq.token_ids for seq in result[0]],
+            [(10, 11, 111), (10, 11, 112), (20, 21, 211)],
+        )
+        self.assertEqual(
+            [seq.parent_beam_indices for seq in result[0]], [(0, 0, 0)] * 2 + [(0, 1, 1)]
+        )
+        self.assertEqual([seq.cumulative_logprob for seq in result[0]], [-0.625] * 3)
+        self.assertEqual(len(result[1]), 1)
+        self.assertEqual(result[1][0].cumulative_logprob, -0.53125)
+        self.assertEqual(state.active_counts, (2, 2))
+        self.assertEqual(state.input_ids.tolist(), [11, 21, 0, 0, 31, 32, 0, 0])
+
+    def test_finish_keeps_atomic_failure_order_and_state(self) -> None:
+        batch_size = 4
+        state = MLUBeamState(
+            device=torch.device("cpu"), beam_width=_WIDTH, temperature=0.0, batch_size=batch_size
+        )
+        entries = [[(10, -0.125)]] * batch_size
+        for stage_entries in (entries, [row for entry in entries for row in (entry, [], [], [])]):
+            self.backend.select.return_value = _candidates(stage_entries)
+            logits = torch.zeros(len(stage_entries), 512)
+            self.assertIsNone(state.advance(logits, self.backend, item_index=0))
+        fields = (
+            "input_ids",
+            "parent_ids",
+            "active_mask",
+            "_prefixes",
+            "_parent_history",
+            "_scores",
+        )
+        before = {name: getattr(state, name).clone() for name in fields}
+        options = BeamOutputOptions(_WIDTH, False, True, True)
+
+        for poison_item, code in ((2, "no_valid_beams"), (1, "beam_device_error")):
+            with self.subTest(poison_item=poison_item):
+                terminal = [row for entry in entries for row in (entry, [], [], [])]
+                terminal[_WIDTH] = []
+                self.backend.select.return_value = _candidates(terminal)
+                logits = torch.zeros(batch_size * _WIDTH, 512)
+                logits[poison_item * _WIDTH, 0] = float("nan")
+
+                failure = state.finish(logits, self.backend, options, item_index=5)
+                assert isinstance(failure, BeamBatchFailure)
+                self.assertEqual((failure.code, failure.item_index), (code, 6))
+                self.assertEqual(state._step, 2)
+                self.assertEqual(state.active_counts, (1,) * batch_size)
+                for name, tensor in before.items():
+                    torch.testing.assert_close(getattr(state, name), tensor)
+
     def test_dynamic_stage_geometry_keeps_request_local_parents(self) -> None:
         state = MLUBeamState(
             device=torch.device("cpu"), beam_width=_WIDTH, temperature=0.0, batch_size=2

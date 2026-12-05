@@ -11,6 +11,7 @@ import torch
 
 from vllm_gr.config.models import CONSTRAINT_TABLE_MAX_DECODE_STEPS
 from vllm_gr.constraints.backend import ConstraintBackend, ConstraintMetadata
+from vllm_gr.constraints.mlu_backend import MLUConstraintBackend
 from vllm_gr.ops.unconstrained_topk import select_unconstrained_candidates
 from vllm_gr.v1.beam.batch_contracts import BeamBatchFailure, BeamOutputOptions, BeamOutputSequence
 
@@ -56,6 +57,7 @@ class MLUBeamState:
         self._parent_history = torch.zeros_like(self._prefixes)
         self._scores = torch.zeros(rows, dtype=torch.float32, device=device)
         self._temperature = torch.tensor([temperature], dtype=torch.float32, device=device)
+        self._unscaled_temperature = temperature in (0.0, 1.0)
         self._trie_ids = None
         if trie_id is not None:
             selectors = trie_id if isinstance(trie_id, tuple) else (trie_id,) * batch_size
@@ -122,6 +124,77 @@ class MLUBeamState:
         execution: BeamBatchExecutionView | None = None,
     ) -> BeamBatchFailure | None:
         """Advance every request or return an atomic failure with its item index."""
+        tokens, scores, viable, status, output_width, candidate_width = self._selection_inputs(
+            logits, backend, execution
+        )
+        counts = (int(status.item()),) if self.batch_size == 1 else tuple(status.tolist())
+        failure = self._batch_failure(counts, item_index)
+        if failure is not None:
+            return failure
+        self._select(tokens, scores, viable, output_width, candidate_width)
+        self._step += 1
+        self._active_counts = counts
+        return None
+
+    @torch.no_grad()
+    def finish(
+        self,
+        logits: torch.Tensor | CompactBeamScores,
+        backend: ConstraintBackend | None,
+        options: BeamOutputOptions,
+        *,
+        item_index: int,
+        execution: BeamBatchExecutionView | None = None,
+    ) -> tuple[tuple[BeamOutputSequence, ...], ...] | BeamBatchFailure:
+        """Read the last stage in one transfer without committing continuation state."""
+        if self._step != self._steps - 1:
+            raise RuntimeError("MLU Beam terminal output requires the final stage")
+        tokens, scores, viable, status, output_width, candidate_width = self._selection_inputs(
+            logits, backend, execution
+        )
+        limit = min(output_width, options.num_return_sequences)
+        payload = self._pack_terminal(
+            tokens, scores, viable, status, limit, candidate_width, options
+        )
+        counts = tuple(payload[:, 0].tolist())
+        failure = self._batch_failure(counts, item_index)
+        if failure is not None:
+            return failure
+
+        num_ids = limit * self._steps
+        tokens_start, tokens_end = 1, 1 + num_ids
+        tokens_cpu = payload[:, tokens_start:tokens_end].reshape(
+            self.batch_size, limit, self._steps
+        )
+        offset = tokens_end
+        parents_cpu = None
+        if options.include_parent_beam_indices:
+            parents_cpu = payload[:, offset : offset + num_ids].reshape_as(tokens_cpu)
+            offset += num_ids
+        scores_cpu = (
+            payload[:, offset:].view(torch.float32) if options.include_cumulative_logprob else None
+        )
+
+        output = []
+        for index, count in enumerate(counts):
+            size = min(count, limit)
+            paths = tokens_cpu[index, :size].tolist()
+            parents = parents_cpu[index, :size].tolist() if parents_cpu is not None else [()] * size
+            values = scores_cpu[index, :size].tolist() if scores_cpu is not None else [None] * size
+            output.append(
+                tuple(
+                    BeamOutputSequence(tuple(path), value, tuple(history), "length", None)
+                    for path, value, history in zip(paths, values, parents, strict=True)
+                )
+            )
+        return tuple(output)
+
+    def _selection_inputs(
+        self,
+        logits: torch.Tensor | CompactBeamScores,
+        backend: ConstraintBackend | None,
+        execution: BeamBatchExecutionView | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int, int]:
         step = self._step
         if step == self._steps:
             raise RuntimeError("Beam generation already completed")
@@ -170,15 +243,30 @@ class MLUBeamState:
                 candidates = select_unconstrained_candidates(
                     logits, self._temperature, candidate_width
                 )
+                invalid_rows = (logits.isnan() | logits.eq(float("inf"))).any(dim=1)
             else:
                 metadata = self.constraint_metadata(input_width, candidate_width)
-                select = backend.select
-                if metadata.trie_ids is not None:
-                    # EngineCore validates the request's selector before dispatch.
-                    select = getattr(backend, "select_admitted", select)
-                candidates = select(logits, metadata)
-            # Inspect the full window even for a beam with zero legal tokens.
-            invalid_rows = (logits.isnan() | logits.eq(float("inf"))).any(dim=1)
+                compact = None
+                if (
+                    step == self._steps - 1
+                    and output_width <= input_width
+                    and logits.device.type == "mlu"
+                    and isinstance(backend, MLUConstraintBackend)
+                ):
+                    compact = backend.select_single_child_admitted(
+                        logits, metadata, unscaled=self._unscaled_temperature
+                    )
+                if compact is None:
+                    select = backend.select
+                    if metadata.trie_ids is not None:
+                        # EngineCore validates the request's selector before dispatch.
+                        select = getattr(backend, "select_admitted", select)
+                    candidates = select(logits, metadata)
+                    # Inspect the full window even for a beam with zero legal tokens.
+                    invalid_rows = (logits.isnan() | logits.eq(float("inf"))).any(dim=1)
+                else:
+                    candidates, invalid_rows = compact
+                    candidate_width = 1
 
         active = self.active_mask.view(batch, width)[:, :input_width]
         candidate_shape = (batch, input_width, candidate_width)
@@ -192,7 +280,17 @@ class MLUBeamState:
         poisoned |= (allowed & (scores.isnan() | scores.eq(float("inf")))).any(dim=(1, 2))
         count = viable.sum(dim=(1, 2), dtype=torch.int32).clamp_max(output_width)
         status = count.masked_fill(poisoned, -1)
-        counts = (int(status.item()),) if batch == 1 else tuple(status.tolist())
+        return (
+            candidates.token_ids.view(batch, -1),
+            scores,
+            viable,
+            status,
+            output_width,
+            candidate_width,
+        )
+
+    @staticmethod
+    def _batch_failure(counts: tuple[int, ...], item_index: int) -> BeamBatchFailure | None:
         for offset, count in enumerate(counts):
             if count == -1:
                 return BeamBatchFailure(
@@ -205,12 +303,43 @@ class MLUBeamState:
                     "no_valid_beams", "No viable Beam candidates", item_index + offset
                 )
 
-        self._select(
-            candidates.token_ids.view(batch, -1), scores, viable, output_width, candidate_width
-        )
-        self._step += 1
-        self._active_counts = counts
         return None
+
+    def _pack_terminal(
+        self,
+        token_ids: torch.Tensor,
+        scores: torch.Tensor,
+        viable: torch.Tensor,
+        status: torch.Tensor,
+        limit: int,
+        candidate_width: int,
+        options: BeamOutputOptions,
+    ) -> torch.Tensor:
+        ranked_scores, order = self._rank(scores, viable, limit)
+        parents = order // candidate_width
+        source = parents if self._row_offsets is None else parents + self._row_offsets
+        source = source.flatten()
+        paths = self._prefixes.index_select(0, source)[:, : self._steps]
+        paths[:, self._step] = token_ids.gather(1, order).flatten()
+        columns = [status[:, None], paths.reshape(self.batch_size, limit * self._steps)]
+        if options.include_parent_beam_indices:
+            history = self._parent_history.index_select(0, source)[:, : self._steps]
+            history[:, self._step] = parents.flatten()
+            columns.append(history.reshape(self.batch_size, limit * self._steps))
+        if options.include_cumulative_logprob:
+            columns.append(ranked_scores.gather(1, order).view(torch.int32))
+        # Status and requested fields share one D2H. Use a bit view to retain
+        # all FP32 score bits while keeping token IDs exact.
+        return torch.cat(columns, dim=1).cpu()
+
+    @staticmethod
+    def _rank(
+        scores: torch.Tensor, viable: torch.Tensor, width: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        scores = scores.masked_fill(~viable, float("-inf")).flatten(1)
+        # Flattening orders equal scores by parent * K + candidate rank.
+        order = scores.argsort(dim=1, descending=True, stable=True)[:, :width]
+        return scores, order
 
     def constraint_metadata(self, input_width: int, candidate_width: int) -> ConstraintMetadata:
         batch, width = self.batch_size, self.beam_width
@@ -237,10 +366,8 @@ class MLUBeamState:
         output_width: int,
         candidate_width: int,
     ) -> None:
-        scores = scores.masked_fill(~viable, float("-inf")).flatten(1)
+        scores, order = self._rank(scores, viable, output_width)
         viable = viable.flatten(1)
-        # Flattening orders equal scores by parent * K + candidate rank.
-        order = scores.argsort(dim=1, descending=True, stable=True)[:, :output_width]
         if self._step < self._steps - 1:
             ranked_parents = order // candidate_width
             group_key = ranked_parents.float().masked_fill(

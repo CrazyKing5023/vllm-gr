@@ -69,6 +69,27 @@ def score_selected_tokens(
     safe_local_ids = local_ids.clamp(0, logits.shape[1] - 1)
     selected_scores = row_logits.gather(1, safe_local_ids) / divisors[:, None]
     log_denominators = torch.logsumexp(row_logits / divisors[:, None], dim=1, keepdim=True)
+    selected_logprobs = _subtract_log_denominators(selected_scores, log_denominators)
+
+    in_window = local_ids.ge(0) & local_ids.lt(logits.shape[1])
+    selected_logprobs.masked_fill_(~(valid_mask & in_window), invalid_logprob)
+    return selected_logprobs
+
+
+def score_unscaled_selected_tokens(
+    logits: torch.Tensor, token_ids: torch.Tensor, valid_mask: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Score admitted IDs at temperature zero or one and report poisoned rows."""
+    selected_scores = logits.gather(1, token_ids.long()).float()
+    log_denominators = logits.float().logsumexp(dim=1, keepdim=True)
+    invalid_rows = (log_denominators.isnan() | log_denominators.isposinf()).flatten()
+    logprobs = _subtract_log_denominators(selected_scores, log_denominators)
+    return logprobs.masked_fill_(~valid_mask, INVALID_LOGIT), invalid_rows
+
+
+def _subtract_log_denominators(
+    selected_scores: torch.Tensor, log_denominators: torch.Tensor
+) -> torch.Tensor:
     # Non-finite denominators: an all-(-inf) window is the "no viable
     # candidate" sentinel and clamps to zero (matching the fused kernel), while
     # a +inf logsumexp only arises from a +inf window element and must surface
@@ -84,11 +105,7 @@ def score_selected_tokens(
         torch.full_like(log_denominators, float("nan")),
         log_denominators,
     )
-    selected_logprobs = selected_scores - log_denominators
-
-    in_window = local_ids.ge(0) & local_ids.lt(logits.shape[1])
-    selected_logprobs.masked_fill_(~(valid_mask & in_window), invalid_logprob)
-    return selected_logprobs
+    return selected_scores - log_denominators
 
 
-__all__ = ["INVALID_LOGIT", "score_selected_tokens"]
+__all__ = ["INVALID_LOGIT", "score_selected_tokens", "score_unscaled_selected_tokens"]
