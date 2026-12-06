@@ -186,7 +186,9 @@ class TestMLUBeamAttention(unittest.TestCase):
 
     @torch.inference_mode()
     def test_grouped_parent_kv_matches_dense_ragged_and_keeps_native_pages(self) -> None:
-        for width in (4, 32, 128):
+        from vllm_gr.v1.worker.mlu.parent_kv import ONEREC_GROUPED_PARENT_KV_WIDTHS
+
+        for width in (4, 32, 128, *ONEREC_GROUPED_PARENT_KV_WIDTHS):
             with self.subTest(width=width):
                 self._check_grouped_parent_kv(width)
 
@@ -251,7 +253,7 @@ class TestMLUBeamAttention(unittest.TestCase):
                 group_prompt_attention=True,
             )
             self.assertIsInstance(default.begin(tuple(positions), lengths), MLUParentKVSession)
-        if width < 128:
+        if width in (4, 32):
             self.assertIsInstance(pool.begin((positions[0],), (lengths[0],)), MLUParentKVSession)
         if width == 4:
             short_pages = tuple(row[:1] for row in positions)
@@ -308,6 +310,69 @@ class TestMLUBeamAttention(unittest.TestCase):
         if first_slots is not None:
             torch.testing.assert_close(session.suffix_kv[:, :, :, 0], first_slots, atol=0, rtol=0)
         torch.testing.assert_close(cache.cpu(), native, atol=0, rtol=0)
+
+    @torch.inference_mode()
+    def test_grouped_only_parent_kv_reserves_private_suffix_storage(self) -> None:
+        from vllm_gr.v1.worker.mlu.parent_kv import (
+            ONEREC_GROUPED_PARENT_KV_WIDTHS,
+            MLUGroupedParentKVSession,
+            MLUParentKVPool,
+        )
+
+        device = torch.device("mlu")
+        max_model_len = 1026
+        batches = (1, 8)
+        key = torch.empty(2, 1, _BLOCK_SIZE, 8, dtype=torch.bfloat16, device=device)
+        value = torch.empty_like(key)
+        prompt_blocks = torch.tensor([0, 1], dtype=torch.int32, device=device)
+        spec = SimpleNamespace(page_size_bytes=2 * key[0].nbytes)
+
+        with patch(
+            "vllm_gr.v1.worker.mlu.parent_kv._native_prefix_caches",
+            return_value={"layer": (key, value)},
+        ):
+            for width in ONEREC_GROUPED_PARENT_KV_WIDTHS:
+                with self.subTest(width=width):
+                    pool = MLUParentKVPool(
+                        {},
+                        batches,
+                        width=width,
+                        max_model_len=max_model_len,
+                        group_prompt_attention=True,
+                    )
+                    self.assertTrue(pool.uses_grouped_prompt_attention)
+                    self.assertFalse(pool._reference_geometries)
+                    rows = max(batches) * width
+                    token_bytes = spec.page_size_bytes // _BLOCK_SIZE
+                    self.assertEqual(pool._pages.nbytes, rows * 2 * token_bytes)
+                    self.assertEqual(pool._gather.nbytes, rows * token_bytes)
+                    session_bytes = 0
+                    for batch in batches:
+                        session = pool.begin((prompt_blocks,) * batch, (17,) * batch)
+                        assert isinstance(session, MLUGroupedParentKVSession)
+                        self.assertIs(session.native_kv["layer"][0], key)
+                        self.assertEqual(session.suffix_kv.shape, (1, 2, batch * width, 2, 1, 8))
+                        session_bytes = sum(
+                            tensor.nbytes
+                            for tensor in (
+                                session.prefix_tables,
+                                session.prefix_query_offsets,
+                                session.prefix_kv_offsets,
+                                session.query_offsets,
+                                session.prompt_positions,
+                            )
+                        )
+                    estimate = pool.estimate_device_bytes(
+                        {"layer": spec},
+                        batches,
+                        width=width,
+                        max_model_len=max_model_len,
+                    )
+                    max_columns = (max_model_len + _BLOCK_SIZE - 1) // _BLOCK_SIZE
+                    worst_table_bytes = batches[-1] * (max_columns - len(prompt_blocks)) * 4
+                    self.assertEqual(
+                        estimate, rows * 3 * token_bytes + session_bytes + worst_table_bytes
+                    )
 
     @torch.inference_mode()
     def test_split_long_prompt_matches_unsplit_grouped_attention(self) -> None:

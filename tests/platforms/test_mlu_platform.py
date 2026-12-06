@@ -659,13 +659,11 @@ class ModelRunnerTest(TestCase):
             patch.object(worker, "get_kv_cache_spec", return_value=specs),
             patch.object(parent_kv, "parent_kv_batch_sizes", return_value=(1,)),
         ):
-            for width in (4, 128):
+            for width in (4, 64, 128, 256, 512):
                 with self.subTest(width=width):
                     gr.beam_max_width = width
                     native_bytes = (
-                        MLUNativeBeamDecode.estimate_device_bytes(specs, 1040)
-                        if width == 128
-                        else 0
+                        MLUNativeBeamDecode.estimate_device_bytes(specs, 1040) if width != 4 else 0
                     )
                     parent_bytes = parent_kv.MLUParentKVPool.estimate_device_bytes(
                         specs, (1,), width=width, max_model_len=1040
@@ -837,6 +835,10 @@ class ModelRunnerTest(TestCase):
             (4, True, (0, 0, 0, 0), (32, 53, 70, 89)),
             (32, True, (16, 32, 16, 16), (0, 5, 6, 9)),
             (128, True, (0, 32, 16, 0), (0, 21, 38, 41)),
+            (64, False, (0, 0, 0, 0), (32, 53, 70, 89)),
+            (128, False, (0, 0, 0, 0), (32, 53, 70, 89)),
+            (256, False, (0, 0, 0, 0), (32, 53, 70, 89)),
+            (512, True, (0, 32, 16, 0), (0, 21, 38, 41)),
         ):
             with self.subTest(width=width, prefix_cache=prefix_cache, cached=cached):
                 runner = object.__new__(MLUGRModelRunner)
@@ -897,6 +899,22 @@ class ModelRunnerTest(TestCase):
                     postprocess.assert_called_once_with(native_batch)
                 pool.score.assert_not_called()
                 self.assertIsNone(runner.execute_model_state)
+                runner.model.compute_logits.assert_called_once()
+
+                if width == 128 and not prefix_cache:
+                    runner._parent_kv_admits.return_value = False
+                    runner.model.compute_logits.reset_mock()
+                    with patch.object(runner, "postprocess_num_computed_tokens") as postprocess:
+                        torch.testing.assert_close(
+                            runner._prefill_logits(scheduled, native_prefill),
+                            torch.arange(4, dtype=torch.int32)[:, None].expand(4, 2),
+                        )
+                        postprocess.assert_called_once_with(native_batch)
+                    runner.model.compute_logits.assert_not_called()
+                    self.assertEqual(pool.score.call_count, 4)
+                    for call, prompt in zip(pool.score.call_args_list, prompts, strict=True):
+                        self.assertIs(call.args[1], prompt)
+                    runner._parent_kv_admits.return_value = True
 
                 runner._gr_parent_kv.uses_grouped_prompt_attention = False
                 for width, opt_in in ((4, False), (32, False), (32, True)):
@@ -918,6 +936,47 @@ class ModelRunnerTest(TestCase):
                         )
                     self.assertEqual(pool.score.call_count, 0 if reuse_prefill else 4)
                     self.assertEqual(runner.model.compute_logits.call_count, int(reuse_prefill))
+
+    def test_stock_qwen_catalog_window_applies_on_native_fallback(self) -> None:
+        from contextlib import contextmanager
+
+        from vllm_gr.v1.worker.mlu import model_runner
+
+        runner = object.__new__(model_runner.MLUGRModelRunner)
+        runner._gr_align_catalog_vocab_window = True
+        runner._gr_parent_kv = None
+        backend = Mock(spec=model_runner.MLUConstraintBackend)
+        events = []
+
+        @contextmanager
+        def scoring_window():
+            events.append("enter")
+            yield
+            events.append("exit")
+
+        backend.use_catalog_vocab_window.side_effect = scoring_window
+
+        def advance(*_args, **_kwargs):
+            events.append("score")
+
+        runner._gr_owner = SimpleNamespace(
+            terminal=False,
+            parent_kv=None,
+            logits=sentinel.logits,
+            state=SimpleNamespace(advance=Mock(side_effect=advance)),
+            last_stage=SimpleNamespace(kind=model_runner.GRStageKind.PREFILL, is_last_stage=False),
+        )
+        with (
+            patch.object(model_runner, "current_backend", return_value=backend),
+            patch.object(
+                model_runner.BeamBatchExecutionView,
+                "from_stage_metadata",
+                return_value=sentinel.execution,
+            ),
+            patch.object(model_runner, "_stage_output", return_value=sentinel.output),
+        ):
+            self.assertIs(runner.sample_gr_stage(), sentinel.output)
+        self.assertEqual(events, ["enter", "score", "exit"])
 
     def test_cached_parent_kv_rebinds_only_changed_prompt_pages(self) -> None:
         import torch
@@ -1254,6 +1313,7 @@ class ModelRunnerTest(TestCase):
             prefill_graph_enabled=False,
             mlu_paged_decode=False,
             mlu_streaming_head=False,
+            mlu_split_long_prefix=False,
         )
         config = SimpleNamespace(
             model_config=model,
@@ -1305,6 +1365,103 @@ class ModelRunnerTest(TestCase):
                         self.assertEqual(parent_kv_batch_sizes(gr, config, 16, sentinel.device), ())
                     with patch.object(model.hf_config, "vocab_size", 151936):
                         self.assertEqual(parent_kv_batch_sizes(gr, config, 16, sentinel.device), ())
+
+            for width in (64, 256, 512):
+                with (
+                    self.subTest(width=width),
+                    patch.object(gr, "beam_max_width", width),
+                    patch.object(deployment, "beam_batch_sizes", (1, 4, 8)),
+                    patch.object(_mlu_ops, "single_query_cached_kv_attn", None, create=True),
+                ):
+                    plan = (min(width, 256), width, width)
+                    with (
+                        patch.object(deployment, "beam_width", plan),
+                        patch.object(deployment, "candidate_width", (min(width, 256),) * 3),
+                        patch.object(_mlu_ops, "flash_attention", Mock(), create=True),
+                    ):
+                        self.assertEqual(
+                            parent_kv_batch_sizes(gr, config, 16, sentinel.device), (1, 4, 8)
+                        )
+                        with patch.object(model, "dtype", torch.float16):
+                            self.assertEqual(
+                                parent_kv_batch_sizes(gr, config, 16, sentinel.device), ()
+                            )
+                    with patch.object(_mlu_ops, "flash_attention", None, create=True):
+                        self.assertEqual(parent_kv_batch_sizes(gr, config, 16, sentinel.device), ())
+
+    def test_stock_qwen3_parent_kv_automatically_admits_supported_profile(self) -> None:
+        import torch
+
+        from vllm_gr.config import ConstraintMode
+        from vllm_gr.v1.worker.mlu.parent_kv import _mlu_ops, parent_kv_batch_sizes
+
+        hf = SimpleNamespace(
+            model_type="qwen3",
+            hidden_size=1024,
+            num_hidden_layers=28,
+            num_attention_heads=16,
+            num_key_value_heads=8,
+            head_dim=128,
+            vocab_size=151936,
+        )
+        model = SimpleNamespace(
+            max_model_len=1024,
+            dtype=torch.bfloat16,
+            quantization=None,
+            enforce_eager=True,
+            hf_config=hf,
+        )
+        deployment = SimpleNamespace(
+            beam_width=(128, 128, 128),
+            candidate_width=(128, 128, 128),
+            beam_batch_sizes=(1, 4, 8),
+            prefill_graph_enabled=False,
+            mlu_paged_decode=True,
+            mlu_streaming_head=False,
+            mlu_split_long_prefix=False,
+        )
+        config = SimpleNamespace(
+            model_config=model,
+            cache_config=SimpleNamespace(cache_dtype="auto", enable_prefix_caching=False),
+            scheduler_config=SimpleNamespace(enable_chunked_prefill=False),
+            parallel_config=SimpleNamespace(tensor_parallel_size=1, pipeline_parallel_size=1),
+            lora_config=None,
+        )
+        gr = SimpleNamespace(
+            beam_max_width=128,
+            beam_max_decode_steps=3,
+            beam_graph_enabled=False,
+            deployment=deployment,
+            constraint=SimpleNamespace(mode=ConstraintMode.TABLE),
+        )
+        with (
+            patch.object(torch.mlu, "get_device_name", return_value="MLU580-X6") as device,
+            patch.object(_mlu_ops, "flash_attention", Mock(), create=True),
+            patch.object(_mlu_ops, "single_query_cached_kv_attn", Mock(), create=True),
+        ):
+            self.assertEqual(parent_kv_batch_sizes(gr, config, 16, sentinel.device), (1, 4, 8))
+            self.assertEqual(parent_kv_batch_sizes(gr, config, 32, sentinel.device), ())
+            for obj, field, value in (
+                (gr, "beam_max_width", 64),
+                (gr, "beam_max_width", 256),
+                (gr, "beam_graph_enabled", True),
+                (deployment, "prefill_graph_enabled", True),
+                (deployment, "mlu_streaming_head", True),
+                (deployment, "mlu_split_long_prefix", True),
+                (deployment, "candidate_width", (64, 128, 128)),
+                (config.cache_config, "enable_prefix_caching", True),
+                (config.scheduler_config, "enable_chunked_prefill", True),
+                (config.parallel_config, "tensor_parallel_size", 2),
+                (model, "dtype", torch.float16),
+                (model, "enforce_eager", False),
+                (hf, "hidden_size", 2048),
+                (hf, "vocab_size", 151669),
+                (_mlu_ops, "flash_attention", None),
+            ):
+                with self.subTest(field=field, value=value), patch.object(obj, field, value):
+                    self.assertEqual(parent_kv_batch_sizes(gr, config, 16, sentinel.device), ())
+            device.return_value = "MLU370-X8"
+            self.assertEqual(parent_kv_batch_sizes(gr, config, 16, sentinel.device), ())
 
     def test_long_shared_tail_uses_only_live_rows_for_full_width(self) -> None:
         import torch

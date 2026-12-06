@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 
-"""Request-local parent KV for incremental OneRec Beam Decode on MLU580."""
+"""Request-local parent KV for incremental Catalog Beam Decode on MLU580."""
 
 from __future__ import annotations
 
@@ -39,7 +39,8 @@ if TYPE_CHECKING:
     from vllm_gr.config import GRConfig
 
 _SUPPORTED_BATCHES = (1, 4, 8)
-_SUPPORTED_WIDTHS = (4, 32, 128)
+ONEREC_GROUPED_PARENT_KV_WIDTHS = (64, 256, 512)
+_SUPPORTED_WIDTHS = (4, 32, 128, *ONEREC_GROUPED_PARENT_KV_WIDTHS)
 _ONEREC_VOCAB_SIZE = 176384
 _PAGE_SIZE = 16
 _REFERENCE_PROMPT_LENGTH = 1024
@@ -59,32 +60,82 @@ def _supports_grouped_prompt_attention(width: int) -> bool:
     return width in _SUPPORTED_WIDTHS and callable(getattr(_mlu_ops, "flash_attention", None))
 
 
+def supports_qwen3_parent_kv(gr: GRConfig, config: VllmConfig, device: torch.device) -> bool:
+    """Check the supported stock Qwen3-0.6B incremental Decode profile."""
+    deployment = gr.deployment
+    if (
+        gr.beam_max_width != 128
+        or gr.beam_graph_enabled
+        or deployment.prefill_graph_enabled
+        or deployment.mlu_streaming_head
+        or deployment.mlu_split_long_prefix
+        or config.cache_config.enable_prefix_caching
+        or not _supports_grouped_prompt_attention(gr.beam_max_width)
+    ):
+        return False
+
+    model = config.model_config
+    hf = model.hf_config
+    parallel = config.parallel_config
+    return (
+        config.cache_config.cache_dtype in ("auto", "bfloat16")
+        and config.lora_config is None
+        and model.dtype == torch.bfloat16
+        and model.quantization is None
+        and parallel.tensor_parallel_size == parallel.pipeline_parallel_size == 1
+        and hf.model_type == "qwen3"
+        and hf.vocab_size == 151936
+        and (
+            hf.hidden_size,
+            hf.num_hidden_layers,
+            hf.num_attention_heads,
+            hf.num_key_value_heads,
+            getattr(hf, "head_dim", None),
+        )
+        == (1024, 28, 16, 8, 128)
+        and torch.mlu.get_device_name(device).startswith("MLU580")
+    )
+
+
 def parent_kv_batch_sizes(
     gr: GRConfig, config: VllmConfig, block_size: int | None, device: torch.device
 ) -> tuple[int, ...]:
-    """Admit the OneRec BF16 Eager Catalog Beam deployment."""
+    """Admit supported BF16 Eager Catalog Beam deployments."""
     width = gr.beam_max_width
     if width not in _SUPPORTED_WIDTHS or block_size != _PAGE_SIZE:
         return ()
-    deployment = gr.deployment
-    fixed_widths = (width,) * CONSTRAINT_TABLE_MAX_DECODE_STEPS
     if (
-        deployment.beam_width not in (None, fixed_widths)
-        or deployment.candidate_width not in (None, fixed_widths)
-        or gr.beam_max_decode_steps != CONSTRAINT_TABLE_MAX_DECODE_STEPS
+        gr.beam_max_decode_steps != CONSTRAINT_TABLE_MAX_DECODE_STEPS
         or configured_constraint_mode(gr) is not ConstraintMode.TABLE
-        or (not deployment.mlu_paged_decode and deployment.beam_batch_sizes != (1,))
-        or (
-            config.cache_config.enable_prefix_caching
-            and not _supports_grouped_prompt_attention(width)
-        )
         or config.scheduler_config.enable_chunked_prefill
         or not config.model_config.enforce_eager
         or config.model_config.max_model_len <= _DECODE_STEPS
-        or getattr(config.model_config.hf_config, "vocab_size", None) != _ONEREC_VOCAB_SIZE
-        or not callable(getattr(_mlu_ops, "single_query_cached_kv_attn", None))
-        or not supports_onerec_bf16_decode(gr, config, block_size, device, allow_graph=True)
     ):
+        return ()
+
+    deployment = gr.deployment
+    if width in ONEREC_GROUPED_PARENT_KV_WIDTHS:
+        # The grouped pool uses native Prompt pages and fixed physical rows.
+        # Logical stage widths and candidate K may vary within those rows.
+        if not _supports_grouped_prompt_attention(width):
+            return ()
+    else:
+        fixed_widths = (width,) * CONSTRAINT_TABLE_MAX_DECODE_STEPS
+        if (
+            deployment.beam_width not in (None, fixed_widths)
+            or deployment.candidate_width not in (None, fixed_widths)
+            or (not deployment.mlu_paged_decode and deployment.beam_batch_sizes != (1,))
+            or (
+                config.cache_config.enable_prefix_caching
+                and not _supports_grouped_prompt_attention(width)
+            )
+            or not callable(getattr(_mlu_ops, "single_query_cached_kv_attn", None))
+        ):
+            return ()
+    onerec = getattr(config.model_config.hf_config, "vocab_size", None) == _ONEREC_VOCAB_SIZE and (
+        supports_onerec_bf16_decode(gr, config, block_size, device, allow_graph=True)
+    )
+    if not onerec and not supports_qwen3_parent_kv(gr, config, device):
         return ()
     return tuple(batch for batch in deployment.beam_batch_sizes if batch in _SUPPORTED_BATCHES)
 
@@ -240,6 +291,9 @@ class MLUParentKVPool:
 
     @staticmethod
     def _max_pages_per_request(width: int, max_model_len: int) -> int:
+        if width in ONEREC_GROUPED_PARENT_KV_WIDTHS:
+            # Grouped Decode borrows the native prefix and only stores its private tokens.
+            return (width * _DECODE_STEPS + _PAGE_SIZE - 1) // _PAGE_SIZE
         max_prompt = max_model_len - _DECODE_STEPS
         pages = max_prompt // _PAGE_SIZE + width
         # A tail ending one slot before the boundary needs two contiguous
@@ -262,11 +316,15 @@ class MLUParentKVPool:
         pages = max_batch * MLUParentKVPool._max_pages_per_request(width, max_model_len)
         kv_bytes = sum(spec.page_size_bytes for spec in specs.values())
         max_columns = (max_model_len + _PAGE_SIZE - 1) // _PAGE_SIZE
-        # Bound the retained reference geometries and one live variable shape.
-        geometry_bytes = sum(
-            (batch * width * (max_columns + 1 + 3 * _DECODE_STEPS) + 1) * 4
-            for batch in (*batch_sizes, max_batch)
-        )
+        if width in ONEREC_GROUPED_PARENT_KV_WIDTHS:
+            # One live prefix table, two request offsets, row offsets and prompt positions.
+            geometry_bytes = (max_batch * (max_columns + 2) + 2 * rows + 3) * 4
+        else:
+            # Bound the retained reference geometries and one live variable shape.
+            geometry_bytes = sum(
+                (batch * width * (max_columns + 1 + 3 * _DECODE_STEPS) + 1) * 4
+                for batch in (*batch_sizes, max_batch)
+            )
         return pages * kv_bytes + rows * (kv_bytes // _PAGE_SIZE) + geometry_bytes
 
     def __init__(
@@ -285,9 +343,12 @@ class MLUParentKVPool:
         self._group_prompt_attention = (
             group_prompt_attention and _supports_grouped_prompt_attention(width)
         )
+        grouped_only = width in ONEREC_GROUPED_PARENT_KV_WIDTHS
         self.uses_grouped_prompt_attention = self._group_prompt_attention and (
-            prefix_caching or width == 128
+            prefix_caching or width == 128 or grouped_only
         )
+        if grouped_only and not self.uses_grouped_prompt_attention:
+            raise ValueError("This MLU parent KV width requires grouped Attention")
         self._layer_indices = {name: index for index, name in enumerate(self._native_kv)}
         sample = next(iter(self._native_kv.values()))[0]
         _, heads, block_size, head_size = sample.shape
@@ -311,7 +372,7 @@ class MLUParentKVPool:
                 )
                 for batch in batch_sizes
             }
-            if self._max_prompt >= _REFERENCE_PROMPT_LENGTH
+            if not grouped_only and self._max_prompt >= _REFERENCE_PROMPT_LENGTH
             else {}
         )
 

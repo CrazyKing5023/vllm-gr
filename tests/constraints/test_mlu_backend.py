@@ -155,6 +155,59 @@ class TestMLUConstraintBackend(unittest.TestCase):
                     [[0, 1], [0, 1]],
                 )
 
+    def test_catalog_vocab_window_is_scoped_and_keeps_global_ids(self) -> None:
+        tokenizer = SimpleNamespace(convert_tokens_to_ids=lambda tokens: list(map(int, tokens)))
+        compiler = ConstraintTableArtifactCompiler(
+            tokenizer, 8, tokenizer_digest="sha256:" + "0" * 64
+        )
+        table = compiler.compile(compile_relations_json([["1", "3", "4"], ["2", "3", "5"]]))
+        backend = MLUConstraintBackend(table, device=self.device, max_rows=4, max_top_k=3)
+        self.addCleanup(backend.close)
+        self.assertEqual(backend.catalog_vocab_window, (1, 5))
+        self.assertIsNone(backend.active_catalog_vocab_window)
+
+        logits = torch.zeros((3, 8))
+        logits[0, 0] = float("nan")
+        logits[1, 7] = float("inf")
+        logits[2, 3] = float("inf")
+        device_logits = logits.to(self.device)
+        root_metadata = self._metadata([[-1, -1, -1]] * 3, torch.tensor([2.0]), 0, 3)
+        _, full_poison = backend.select_admitted_with_invalid_rows(device_logits, root_metadata)
+        self.assertEqual(full_poison.tolist(), [True, True, True])
+
+        with backend.use_catalog_vocab_window():
+            root, root_poison = backend.select_admitted_with_invalid_rows(
+                device_logits, root_metadata
+            )
+            self.assertEqual(root_poison.tolist(), [False, False, True])
+            self.assertEqual(root.token_ids[0].tolist(), [1, 2, 0])
+            self.assertEqual(root.valid_mask[0].tolist(), [True, True, False])
+            torch.testing.assert_close(
+                root.logprobs[0].cpu(), torch.tensor([-np.log(5), -np.log(5), INVALID_LOGIT]),
+                rtol=1e-6, atol=1e-6, check_dtype=False,
+            )
+            with backend.use_catalog_vocab_window():
+                terminal_metadata = self._metadata(
+                    [[1, 3, -1], [7, 3, -1], [2, 3, -1]], torch.ones(1), 2, 3
+                )
+                result = backend.select_single_child_admitted(
+                    device_logits, terminal_metadata, unscaled=True
+                )
+                assert result is not None
+                terminal, terminal_poison = result
+                self.assertEqual(terminal.token_ids.tolist(), [[4], [0], [5]])
+                self.assertEqual(terminal.valid_mask.tolist(), [[True], [False], [True]])
+                self.assertEqual(terminal_poison.tolist(), [False, False, True])
+                self.assertAlmostEqual(terminal.logprobs[0, 0].item(), -np.log(5), places=6)
+                self.assertTrue(torch.isnan(terminal.logprobs[2, 0]).item())
+            self.assertEqual(backend.active_catalog_vocab_window, (1, 5))
+
+        self.assertIsNone(backend.active_catalog_vocab_window)
+        with self.assertRaisesRegex(RuntimeError, "restore scope"):
+            with backend.use_catalog_vocab_window():
+                raise RuntimeError("restore scope")
+        self.assertIsNone(backend.active_catalog_vocab_window)
+
     def test_multi_trie_keeps_overlapping_prefixes_isolated_at_every_step(self) -> None:
         tokenizer = SimpleNamespace(convert_tokens_to_ids=lambda tokens: list(map(int, tokens)))
         compiler = ConstraintTableArtifactCompiler(

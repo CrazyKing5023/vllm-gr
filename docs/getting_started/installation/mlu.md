@@ -279,19 +279,27 @@ or more also reserves one shared query and output tile for long Attention.
 ### Incremental parent KV Decode
 
 The MLU580 worker selects incremental parent KV Decode automatically for
-the profile below. The runtime must provide paged single-query Attention.
+the profile below.
 
 - Unquantized OneRec-1.7B, ModelRunner V2 Eager, TP1 and PP1, with BF16 weights
   and KV storage.
-- Three Catalog Beam stages with an equal, fixed Beam and candidate width of
-  4, 32, or 128. Prompts in one batch can have different lengths. The longest
-  prompt, including the SID start token, must fit with two Decode tokens in
+- Three Catalog Beam stages. W4, W32, and W128 use a fixed Beam and candidate
+  width and require paged single-query Attention. W64, W256, and W512 use
+  grouped prompt Attention and can use different logical Beam and candidate
+  widths by stage. A W512 deployment can use `beam_width: [256, 512, 512]`
+  and `candidate_width: [256, 256, 256]` with a Catalog that has enough
+  branches. This keeps the per-parent candidate width within the CUDA
+  Catalog limit of 256.
+- Prompts in one batch can have different lengths. The longest prompt,
+  including the SID start token, must fit with two Decode tokens in
   `max-model-len`.
 - Batches of one, four, or eight requests. Configure the supported request
   counts with `gr.beam_batch_sizes`.
-- Chunked Prefill and LoRA are disabled. GR Graph is
-  optional and subject to the limits below. Prefix Cache requires grouped prompt
-  Attention and its native flash attention operator at W4, W32, or W128.
+- Chunked Prefill and LoRA are disabled. For W64, W256, and W512, set
+  `gr.beam_graph_enabled: false` and `gr.prefill_graph_enabled: false`, and
+  keep `gr.mlu_paged_decode` at its default. Other widths can use GR Graph
+  within the limits below. Prefix Cache requires grouped prompt Attention
+  and its native FlashAttention operator.
 - The optional tiled LM head is supported on eligible W32/W128 deployments.
   The worker preserves the incremental Decode route when it uses the native
   projection for an unsupported head, input shape, or temperature.
@@ -313,9 +321,30 @@ from native BF16 full-sequence replay.
 The additional workspace depends on the deployed width, batch capacity, and
 maximum prompt length. For example, W128 with B8 and `max-model-len=1026`
 reserves about 4.47 GiB, including room for requests whose suffixes cross a
-page boundary. Automatic native KV sizing reserves this memory. With explicit
+page boundary. The grouped-only W64, W256, and W512 worker reserves private
+suffix and parent-gather buffers and reads the prompt directly from native KV.
+Automatic native KV sizing reserves this memory. With explicit
 `kv-cache-memory-bytes`, allow this workspace in addition to the native KV
 allocation and the existing Beam workspaces.
+
+### Stock Qwen3-0.6B incremental Decode
+
+Stock Qwen3-0.6B automatically uses parent KV Decode for BF16 ModelRunner
+V2 Eager on MLU580, TP1 and PP1, three Catalog stages with a fixed Beam and
+candidate width of 128, and request batch sizes of 1, 4, or 8. Use KV with
+16-token pages, the native grouped prompt Attention operator, and
+unquantized weights. Disable Prefix Cache, Chunked Prefill, GR Graph,
+tiled LM-head scoring, split Prompt Attention, and LoRA.
+
+Prefill projects the final native query row for each request in caller order.
+The LM head projects the full vocabulary. Each stage scores legal tokens
+over the same contiguous Catalog normalization window as the CUDA backend.
+This window spans the lowest through highest token ID in the loaded artifact.
+The batched Prefill and grouped incremental Attention can change BF16 log
+probabilities and ranking relative to native full-sequence replay. The worker
+uses native Decode if a batch is ineligible for incremental Decode or its
+workspace is unavailable. A deployment eligible for the Catalog window
+keeps that same score domain on both Decode paths.
 
 ## Narrow Eager Catalog Beam
 

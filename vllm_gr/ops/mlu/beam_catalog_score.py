@@ -39,6 +39,7 @@ def _partial_catalog_stats(
     Stats,
     ROWS: tl.constexpr,
     VOCAB: tl.constexpr,
+    ROW_STRIDE: tl.constexpr,
     TILES: tl.constexpr,
     TILE: tl.constexpr,
     TEMPERATURES: tl.constexpr,
@@ -47,7 +48,7 @@ def _partial_catalog_stats(
     for task in range(tl.program_id(0), ROWS * TILES, tl.num_programs(0)):
         row, tile = task // TILES, task % TILES
         token = tile * TILE + offsets
-        logits = tl.load(Logits + row * VOCAB + token, token < VOCAB, other=-float("inf")).to(
+        logits = tl.load(Logits + row * ROW_STRIDE + token, token < VOCAB, other=-float("inf")).to(
             tl.float32
         )
         # Track original NaN/+Inf separately from overflow during scaling.
@@ -78,6 +79,8 @@ def _finish_catalog_scores(
     InvalidRows,
     ROWS: tl.constexpr,
     VOCAB: tl.constexpr,
+    ROW_STRIDE: tl.constexpr,
+    VOCAB_OFFSET: tl.constexpr,
     TILES: tl.constexpr,
     TILE_WIDTH: tl.constexpr,
     BLOCK_ROWS: tl.constexpr,
@@ -103,9 +106,9 @@ def _finish_catalog_scores(
     poison_code = tl.max(partial_poisoned, axis=1)
 
     if TOP_K == 1:
-        token = tl.load(Tokens + row, valid_row, other=0)
+        token = tl.load(Tokens + row, valid_row, other=0) - VOCAB_OFFSET
         valid = tl.load(Valid + row, valid_row, other=False) & (token >= 0) & (token < VOCAB)
-        selected = tl.load(Logits + row * VOCAB + token, valid, other=0).to(tl.float32)
+        selected = tl.load(Logits + row * ROW_STRIDE + token, valid, other=0).to(tl.float32)
         if TEMPERATURES != 0:
             divisor = _temperature_divisor(Temperatures, row, valid_row, TEMPERATURES)
             selected = tl.div_rn(selected, divisor)
@@ -115,9 +118,9 @@ def _finish_catalog_scores(
         slot = tl.arange(0, BLOCK_CANDIDATES)
         candidate = row[:, None] * TOP_K + slot[None, :]
         in_output = valid_row[:, None] & (slot[None, :] < TOP_K)
-        token = tl.load(Tokens + candidate, in_output, other=0)
+        token = tl.load(Tokens + candidate, in_output, other=0) - VOCAB_OFFSET
         valid = tl.load(Valid + candidate, in_output, other=False) & (token >= 0) & (token < VOCAB)
-        selected = tl.load(Logits + row[:, None] * VOCAB + token, valid, other=0).to(tl.float32)
+        selected = tl.load(Logits + row[:, None] * ROW_STRIDE + token, valid, other=0).to(tl.float32)
         if TEMPERATURES != 0:
             divisor = _temperature_divisor(Temperatures, row, valid_row, TEMPERATURES)
             selected = tl.div_rn(selected, divisor[:, None] if TEMPERATURES != 1 else divisor)
@@ -131,11 +134,15 @@ def score_selected_tokens_mlu(
     token_ids: torch.Tensor,
     valid_mask: torch.Tensor,
     temperatures: torch.Tensor | None = None,
+    *,
+    vocab_offset: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Score preselected IDs and return original-window poisoned-row flags.
 
     The caller owns candidate order and structural validity. Temperatures
-    may be shared or per row and must be finite and non-negative.
+    may be shared or per row and must be finite and non-negative. Columns
+    are contiguous within each row; a view may keep the original row stride.
+    Candidate IDs remain global and the offset locates the first column.
     """
     if (
         not _HAS_MLU_TRITON
@@ -146,11 +153,16 @@ def score_selected_tokens_mlu(
     ):
         return None
     rows, vocab = logits.shape
+    row_stride = logits.stride(0)
     top_k = token_ids.shape[1]
     if (
         not rows
         or not vocab
-        or logits.numel() >= 2**31
+        or logits.stride(1) != 1
+        or row_stride < vocab
+        or (rows - 1) * row_stride + vocab >= 2**31
+        or type(vocab_offset) is not int
+        or not 0 <= vocab_offset <= 2**31 - vocab
         or not 1 <= top_k <= _MAX_SELECTED_TOKENS
         or token_ids.shape[0] != rows
         or valid_mask.shape != token_ids.shape
@@ -158,7 +170,6 @@ def score_selected_tokens_mlu(
         or valid_mask.device != logits.device
         or token_ids.dtype != torch.int32
         or valid_mask.dtype != torch.bool
-        or not logits.is_contiguous()
         or not token_ids.is_contiguous()
         or not valid_mask.is_contiguous()
     ):
@@ -186,6 +197,7 @@ def score_selected_tokens_mlu(
         stats,
         rows,
         vocab,
+        row_stride,
         tiles,
         _VOCAB_TILE,
         temperature_count,
@@ -202,6 +214,8 @@ def score_selected_tokens_mlu(
         invalid_rows,
         rows,
         vocab,
+        row_stride,
+        vocab_offset,
         tiles,
         triton.next_power_of_2(tiles),
         _MERGE_ROWS,
@@ -216,9 +230,13 @@ def score_selected_tokens_mlu(
 
 
 def score_single_child_mlu(
-    logits: torch.Tensor, token_ids: torch.Tensor, valid_mask: torch.Tensor
+    logits: torch.Tensor,
+    token_ids: torch.Tensor,
+    valid_mask: torch.Tensor,
+    *,
+    vocab_offset: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Score one child at unit temperature using the shared operator."""
     if token_ids.ndim != 2 or token_ids.shape[1] != 1:
         return None
-    return score_selected_tokens_mlu(logits, token_ids, valid_mask)
+    return score_selected_tokens_mlu(logits, token_ids, valid_mask, vocab_offset=vocab_offset)

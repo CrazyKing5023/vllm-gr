@@ -106,3 +106,53 @@ def test_multi_child_scaled_scores_keep_order_and_original_poison_flags(
     assert scores[0, 0].item() == scores[0, 1].item()
     assert invalid_rows[6].item()
     assert not invalid_rows[8].item()
+
+
+@pytest.mark.parametrize("single_child", (False, True))
+@torch.inference_mode()
+def test_strided_catalog_window_uses_global_ids_and_masks_outside_poison(
+    mlu_device: torch.device, single_child: bool
+) -> None:
+    from vllm_gr.ops.mlu.beam_catalog_score import (
+        score_selected_tokens_mlu,
+        score_single_child_mlu,
+    )
+
+    rows, vocab, offset, width = 9, 8201, 1, 8195
+    full = ((torch.arange(vocab) % 97).float() / 16 - 6).repeat(rows, 1).bfloat16()
+    full[0, 0] = float("nan")
+    full[1, -1] = float("inf")
+    full[2, 4099] = float("inf")
+    full[3, 4099] = float("nan")
+    full[4, 1:8196] = float("-inf")
+    full[8, -1] = 100
+    token_ids = torch.tensor([offset, offset + width - 1, 0], dtype=torch.int32).repeat(rows, 1)
+    valid = token_ids != 0
+    valid[3] = False
+    temps = torch.tensor([0.0, 1.0, 2.0, 0.6, 1.0, 0.5, 0.6, 2.0, 1.0])
+    window = full.narrow(1, offset, width)
+    device_window = full.to(mlu_device).narrow(1, offset, width)
+    assert not device_window.is_contiguous()
+    assert device_window.stride() == (vocab, 1) and device_window.storage_offset() == offset
+
+    if single_child:
+        token_ids = token_ids[:, :1].contiguous()
+        valid = valid[:, :1].contiguous()
+        expected, expected_invalid = score_unscaled_selected_tokens(
+            window, token_ids, valid, vocab_offset=offset
+        )
+        actual = score_single_child_mlu(
+            device_window, token_ids.to(mlu_device), valid.to(mlu_device), vocab_offset=offset
+        )
+    else:
+        expected = score_selected_tokens(window, token_ids, valid, temps, vocab_offset=offset)
+        expected_invalid = (window.isnan() | window.isposinf()).any(dim=1)
+        actual = score_selected_tokens_mlu(
+            device_window, token_ids.to(mlu_device), valid.to(mlu_device), temps.to(mlu_device),
+            vocab_offset=offset,
+        )
+    assert actual is not None, "expected a strided native MLU Catalog score launch"
+    scores, invalid = actual
+    torch.testing.assert_close(scores.cpu(), expected, atol=2e-5, rtol=0.0, equal_nan=True)
+    torch.testing.assert_close(invalid.cpu(), expected_invalid)
+    assert invalid.tolist() == [False, False, True, True, False, False, False, False, False]

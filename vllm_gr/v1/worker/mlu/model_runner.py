@@ -72,10 +72,12 @@ from .native_decode import (
     uses_native_decode,
 )
 from .parent_kv import (
+    ONEREC_GROUPED_PARENT_KV_WIDTHS,
     MLUGroupedParentKVSession,
     MLUParentKVPool,
     MLUParentKVSession,
     parent_kv_batch_sizes,
+    supports_qwen3_parent_kv,
 )
 from .prefill_graph import MLUBeamPrefillGraph
 from .streaming_head import (
@@ -207,6 +209,7 @@ class MLUGRModelRunner(MLUModelRunner):
     _gr_prefill_graph: MLUBeamPrefillGraph | None = None
     _gr_parent_kv: MLUParentKVPool | None = None
     _gr_parent_kv_budget_available = True
+    _gr_align_catalog_vocab_window = False
     _gr_parent_kv_forwards = 0
     _gr_parent_kv_rows = 0
     _gr_parent_kv_inherited_rows = 0
@@ -268,6 +271,7 @@ class MLUGRModelRunner(MLUModelRunner):
             self._gr_prefill_graph.close()
             self._gr_prefill_graph = None
         self._gr_parent_kv = None
+        self._gr_align_catalog_vocab_window = False
         super().initialize_kv_cache(*args, **kwargs)
         gr = GRConfig.from_vllm_config(self.vllm_config)
         if gr.beam_max_width is None:
@@ -330,32 +334,37 @@ class MLUGRModelRunner(MLUModelRunner):
             and supports_long_shared_tail(gr, self.vllm_config, block_size, self.device)
         ):
             self._gr_attention_execution.long_shared_tail_enabled = True
-        if (
-            not native_replay
-            and self._gr_parent_kv_budget_available
-            and spec.dtype == torch.bfloat16
-        ):
-            batch_sizes = parent_kv_batch_sizes(gr, self.vllm_config, block_size, self.device)
-            if batch_sizes:
-                try:
-                    self._gr_parent_kv = MLUParentKVPool(
-                        layers,
-                        batch_sizes,
-                        width=gr.beam_max_width,
-                        max_model_len=self.model_config.max_model_len,
-                        group_prompt_attention=True,
-                        prefix_caching=self.vllm_config.cache_config.enable_prefix_caching,
-                        group_w32_prompt_attention=gr.deployment.mlu_grouped_w32_decode,
-                        split_long_prefix=(
-                            gr.deployment.mlu_split_long_prefix
-                            and not gr.beam_graph_enabled
-                            and not self.vllm_config.cache_config.enable_prefix_caching
-                        ),
-                    )
-                except ValueError as error:
-                    logger.info("MLU parent KV requires compatible native KV pages: %s", error)
-                except torch.OutOfMemoryError:
-                    logger.warning("MLU parent KV workspace unavailable, using native Beam Decode")
+        parent_batches = (
+            parent_kv_batch_sizes(gr, self.vllm_config, block_size, self.device)
+            if spec.dtype == torch.bfloat16
+            else ()
+        )
+        if parent_batches:
+            # Scoring follows the deployment even when a batch uses native Decode.
+            self._gr_align_catalog_vocab_window = supports_qwen3_parent_kv(
+                gr, self.vllm_config, self.device
+            )
+        if parent_batches and self._gr_parent_kv_budget_available:
+            try:
+                self._gr_parent_kv = MLUParentKVPool(
+                    layers,
+                    parent_batches,
+                    width=gr.beam_max_width,
+                    max_model_len=self.model_config.max_model_len,
+                    group_prompt_attention=True,
+                    prefix_caching=self.vllm_config.cache_config.enable_prefix_caching,
+                    group_w32_prompt_attention=gr.deployment.mlu_grouped_w32_decode,
+                    split_long_prefix=(
+                        gr.deployment.mlu_split_long_prefix
+                        and gr.beam_max_width not in ONEREC_GROUPED_PARENT_KV_WIDTHS
+                        and not gr.beam_graph_enabled
+                        and not self.vllm_config.cache_config.enable_prefix_caching
+                    ),
+                )
+            except ValueError as error:
+                logger.info("MLU parent KV requires compatible native KV pages: %s", error)
+            except torch.OutOfMemoryError:
+                logger.warning("MLU parent KV workspace unavailable, using native Beam Decode")
         if gr.beam_graph_enabled:
             self._gr_decode_graph = MLUBeamDecodeGraph(self.device, self._decode_hidden)
         if gr.deployment.prefill_graph_enabled:
@@ -493,6 +502,7 @@ class MLUGRModelRunner(MLUModelRunner):
             prefix_caching = self.vllm_config.cache_config.enable_prefix_caching
             if (
                 width == 128
+                or width in ONEREC_GROUPED_PARENT_KV_WIDTHS
                 or (prefix_caching and parent_pool.uses_grouped_prompt_attention)
                 or (
                     not prefix_caching
@@ -615,9 +625,14 @@ class MLUGRModelRunner(MLUModelRunner):
         return (
             all(0 < length <= max_prompt_length for length in stage.num_prompt_tokens_by_request)
             and params.max_tokens == CONSTRAINT_TABLE_MAX_DECODE_STEPS
-            and params.dynamic_beam_widths in (None, fixed_widths)
-            and params.per_parent_beam_widths in (None, fixed_widths)
-            and params.candidate_width in (None, width)
+            and (
+                width in ONEREC_GROUPED_PARENT_KV_WIDTHS
+                or (
+                    params.dynamic_beam_widths in (None, fixed_widths)
+                    and params.per_parent_beam_widths in (None, fixed_widths)
+                    and params.candidate_width in (None, width)
+                )
+            )
         )
 
     def _decode_parent_kv(
@@ -750,23 +765,37 @@ class MLUGRModelRunner(MLUModelRunner):
             try:
                 backend = current_backend(getattr(self, "constraint_backend", None))
                 execution = BeamBatchExecutionView.from_stage_metadata(stage)
-                if stage.is_last_stage:
-                    copy_stream = getattr(self, "output_copy_stream", None)
-                    if copy_stream is not None and self.device.type == "mlu":
-                        payload, limit = owner.state.pack_terminal(
-                            logits, backend, stage.output_options, execution=execution
-                        )
-                        output = _AsyncMLUTerminalOutput(
-                            owner.state, stage, owner.protocol_version, payload, limit, copy_stream
-                        )
-                        owner.terminal = True
-                        owner.parent_kv = None
-                        return output
-                    result = owner.state.finish(
-                        logits, backend, stage.output_options, item_index=0, execution=execution
-                    )
+                if self._gr_align_catalog_vocab_window and isinstance(
+                    backend, MLUConstraintBackend
+                ):
+                    scoring_window = backend.use_catalog_vocab_window()
                 else:
-                    result = owner.state.advance(logits, backend, item_index=0, execution=execution)
+                    scoring_window = nullcontext()
+                with scoring_window:
+                    if stage.is_last_stage:
+                        copy_stream = getattr(self, "output_copy_stream", None)
+                        if copy_stream is not None and self.device.type == "mlu":
+                            payload, limit = owner.state.pack_terminal(
+                                logits, backend, stage.output_options, execution=execution
+                            )
+                            output = _AsyncMLUTerminalOutput(
+                                owner.state,
+                                stage,
+                                owner.protocol_version,
+                                payload,
+                                limit,
+                                copy_stream,
+                            )
+                            owner.terminal = True
+                            owner.parent_kv = None
+                            return output
+                        result = owner.state.finish(
+                            logits, backend, stage.output_options, item_index=0, execution=execution
+                        )
+                    else:
+                        result = owner.state.advance(
+                            logits, backend, item_index=0, execution=execution
+                        )
             except Exception:
                 owner.parent_kv = None
                 raise

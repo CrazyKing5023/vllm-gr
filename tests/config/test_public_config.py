@@ -87,7 +87,12 @@ def test_default_document_declares_every_public_option() -> None:
 
 @pytest.mark.parametrize(  # type: ignore[misc]
     "option",
-    ["mlu_paged_decode", "mlu_streaming_head", "mlu_split_long_prefix", "mlu_grouped_w32_decode"],
+    [
+        "mlu_paged_decode",
+        "mlu_streaming_head",
+        "mlu_split_long_prefix",
+        "mlu_grouped_w32_decode",
+    ],
 )
 def test_mlu_options_use_public_settings_and_worker_snapshot(tmp_path: Path, option: str) -> None:
     assert not getattr(load_gr_config().deployment, option)
@@ -405,6 +410,7 @@ def test_step_widths_and_capacity(tmp_path: Path) -> None:
         ({"beam_width": [4], "candidate_width": [4], "result_width": 5}, "result_width"),
         ({"beam_width": 4, "candidate_width": 4}, "nonempty list"),
         ({"dense_prefill": "flash"}, "gr.dense_prefill"),
+        ({"mlu_qwen3_parent_kv": True}, "Unknown gr settings.*mlu_qwen3_parent_kv"),
         ({"prefix_min_chain_us": -1}, "gr.prefix_min_chain_us"),
         ({"prefix_min_chain_us": float("nan")}, "gr.prefix_min_chain_us"),
     ],
@@ -496,7 +502,12 @@ def test_startup_logs_the_complete_public_snapshot(monkeypatch: pytest.MonkeyPat
 @pytest.mark.parametrize("backend", ["cuda", "npu"])  # type: ignore[misc]
 @pytest.mark.parametrize(  # type: ignore[misc]
     "option",
-    ["mlu_paged_decode", "mlu_streaming_head", "mlu_split_long_prefix", "mlu_grouped_w32_decode"],
+    [
+        "mlu_paged_decode",
+        "mlu_streaming_head",
+        "mlu_split_long_prefix",
+        "mlu_grouped_w32_decode",
+    ],
 )
 def test_mlu_options_rejected_before_non_mlu_native_setup(
     backend: str, option: str, monkeypatch: pytest.MonkeyPatch

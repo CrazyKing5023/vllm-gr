@@ -5,6 +5,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from importlib.util import find_spec
 
 import torch
@@ -18,7 +21,7 @@ from vllm_gr.constraints.backend import (
     validate_select_inputs,
 )
 from vllm_gr.constraints.scoring import score_selected_tokens, score_unscaled_selected_tokens
-from vllm_gr.constraints.table import ConstraintTable, validate_constraint_table
+from vllm_gr.constraints.table import ConstraintTable, token_id_window, validate_constraint_table
 
 
 def _has_catalog_scorer(logits: torch.Tensor) -> bool:
@@ -46,6 +49,10 @@ class MLUConstraintBackend:
         if type(max_top_k) is not int or max_top_k < 1:
             raise ValueError("max_top_k must be a positive integer")
         validate_constraint_table(table)
+        self._catalog_vocab_window = token_id_window(
+            table.first_token_ids, table.prefix1_values, table.prefix2_values
+        )
+        self._catalog_vocab_window_enabled = ContextVar("mlu_catalog_vocab_window", default=False)
         root_offsets = table.root_offsets
         self._max_root_degree = int((root_offsets[1:] - root_offsets[:-1]).max())
         tensors = {
@@ -68,6 +75,27 @@ class MLUConstraintBackend:
     @property
     def info(self) -> ConstraintBackendInfo:
         return self._info
+
+    @property
+    def catalog_vocab_window(self) -> tuple[int, int]:
+        return self._catalog_vocab_window
+
+    @property
+    def active_catalog_vocab_window(self) -> tuple[int, int] | None:
+        return self.catalog_vocab_window if self._catalog_vocab_window_enabled.get() else None
+
+    @contextmanager
+    def use_catalog_vocab_window(self) -> Iterator[None]:
+        """Normalize scoped selections over the CUDA Catalog's logical window."""
+        previous = self._catalog_vocab_window_enabled.set(True)
+        try:
+            yield
+        finally:
+            self._catalog_vocab_window_enabled.reset(previous)
+
+    def _logical_score_logits(self, logits: torch.Tensor) -> torch.Tensor:
+        window = self.active_catalog_vocab_window
+        return logits if window is None else logits.narrow(1, *window)
 
     def _candidates(
         self,
@@ -155,7 +183,8 @@ class MLUConstraintBackend:
             logits, metadata, check_trie_id_range=False, unscaled=unscaled
         )
         if invalid_rows is None:
-            invalid_rows = (logits.isnan() | logits.isposinf()).any(dim=1)
+            scored_logits = self._logical_score_logits(logits)
+            invalid_rows = (scored_logits.isnan() | scored_logits.isposinf()).any(dim=1)
         return candidates, invalid_rows
 
     @torch.no_grad()
@@ -165,7 +194,7 @@ class MLUConstraintBackend:
         """Select one terminal child per row when the admitted table permits it.
 
         The worker may pass `unscaled` when request temperatures are all zero or one.
-        In that case the full-window normalizer also identifies poisoned rows.
+        The normalizer also identifies poisoned rows in the selected logits window.
         """
         tensors = self._tensors
         if tensors is None:
@@ -178,23 +207,32 @@ class MLUConstraintBackend:
 
         token_ids, valid_mask = self._candidates(tensors, metadata, compact_single_child=True)
         token_ids = token_ids.masked_fill(~valid_mask, 0)
+        scored_logits = self._logical_score_logits(logits)
+        window = self.active_catalog_vocab_window
+        offset = 0 if window is None else window[0]
         scored = None
-        if _has_catalog_scorer(logits):
+        if _has_catalog_scorer(scored_logits):
             from vllm_gr.ops.mlu import beam_catalog_score
 
             if unscaled:
-                scored = beam_catalog_score.score_single_child_mlu(logits, token_ids, valid_mask)
+                scored = beam_catalog_score.score_single_child_mlu(
+                    scored_logits, token_ids, valid_mask, vocab_offset=offset
+                )
             else:
                 scored = beam_catalog_score.score_selected_tokens_mlu(
-                    logits, token_ids, valid_mask, metadata.temperatures
+                    scored_logits, token_ids, valid_mask, metadata.temperatures, vocab_offset=offset
                 )
         if scored is not None:
             logprobs, invalid_rows = scored
         elif unscaled:
-            logprobs, invalid_rows = score_unscaled_selected_tokens(logits, token_ids, valid_mask)
+            logprobs, invalid_rows = score_unscaled_selected_tokens(
+                scored_logits, token_ids, valid_mask, vocab_offset=offset
+            )
         else:
-            logprobs = score_selected_tokens(logits, token_ids, valid_mask, metadata.temperatures)
-            invalid_rows = (logits.isnan() | logits.isposinf()).any(dim=1)
+            logprobs = score_selected_tokens(
+                scored_logits, token_ids, valid_mask, metadata.temperatures, vocab_offset=offset
+            )
+            invalid_rows = (scored_logits.isnan() | scored_logits.isposinf()).any(dim=1)
         candidates = build_constraint_output(
             token_ids, logprobs, valid_mask, logits=logits, top_k=1
         )
@@ -226,15 +264,24 @@ class MLUConstraintBackend:
         order = scores.argsort(dim=1, descending=True, stable=True)[:, : metadata.top_k]
         valid_mask = candidate_mask.gather(1, order).contiguous()
         token_ids = candidate_ids.gather(1, order).masked_fill(~valid_mask, 0).contiguous()
+        scored_logits = self._logical_score_logits(logits)
+        window = self.active_catalog_vocab_window
+        offset = 0 if window is None else window[0]
         scored = None
-        if metadata.current_step > 0 and _has_catalog_scorer(logits):
+        if metadata.current_step > 0 and _has_catalog_scorer(scored_logits):
             from vllm_gr.ops.mlu import beam_catalog_score
 
             scored = beam_catalog_score.score_selected_tokens_mlu(
-                logits, token_ids, valid_mask, None if unscaled else metadata.temperatures
+                scored_logits,
+                token_ids,
+                valid_mask,
+                None if unscaled else metadata.temperatures,
+                vocab_offset=offset,
             )
         if scored is None:
-            logprobs = score_selected_tokens(logits, token_ids, valid_mask, metadata.temperatures)
+            logprobs = score_selected_tokens(
+                scored_logits, token_ids, valid_mask, metadata.temperatures, vocab_offset=offset
+            )
             invalid_rows = None
         else:
             logprobs, invalid_rows = scored

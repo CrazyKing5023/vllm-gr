@@ -179,8 +179,10 @@ can use either ModelRunner on CUDA within the supported scope. The names
 | `gr.enable_radix_topk` | `true` opts into Radix Top-K for fixed-width CUDA Beam Decode. Defaults to `false`. |
 | `gr.max_decode_steps` | Generation capacity, excluding begin and end markers. It must cover the width lists and defaults to 3. |
 
-The MLU worker selects incremental parent KV Decode automatically for the
-qualified OneRec profile. See [incremental parent KV Decode on MLU580](../getting_started/installation/mlu.md#incremental-parent-kv-decode).
+The MLU worker selects incremental parent KV Decode automatically for
+supported [OneRec](../getting_started/installation/mlu.md#incremental-parent-kv-decode)
+and [stock Qwen3-0.6B](../getting_started/installation/mlu.md#stock-qwen3-06b-incremental-decode)
+deployments.
 
 Unconstrained generation accepts widths from 1 to 1024. On Ascend,
 unconstrained generation requires equal candidate and retained widths at each
