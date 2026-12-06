@@ -94,7 +94,12 @@ def supports_long_shared_tail(
 
 
 def supports_onerec_bf16_decode(
-    gr: GRConfig, config: VllmConfig, block_size: int, device: torch.device
+    gr: GRConfig,
+    config: VllmConfig,
+    block_size: int,
+    device: torch.device,
+    *,
+    allow_graph: bool = False,
 ) -> bool:
     """Check the device and model geometry shared by OneRec Decode paths."""
     if block_size != 16:
@@ -104,7 +109,7 @@ def supports_onerec_bf16_decode(
     parallel = config.parallel_config
     return (
         not gr.deployment.mlu_streaming_head
-        and not gr.beam_graph_enabled
+        and (allow_graph or not gr.beam_graph_enabled)
         and config.cache_config.cache_dtype in ("auto", "bfloat16")
         and config.lora_config is None
         and model.dtype == torch.bfloat16

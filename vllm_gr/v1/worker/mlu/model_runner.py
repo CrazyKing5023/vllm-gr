@@ -168,6 +168,13 @@ class MLUGRModelRunner(MLUModelRunner):
                 raise RuntimeError(f"MLU Beam constraint warmup failed: {failure.message}")
 
     def initialize_kv_cache(self, *args, **kwargs) -> None:
+        # Graphs borrow the native and parent KV storage from the previous binding.
+        if self._gr_decode_graph is not None:
+            self._gr_decode_graph.close()
+            self._gr_decode_graph = None
+        if self._gr_prefill_graph is not None:
+            self._gr_prefill_graph.close()
+            self._gr_prefill_graph = None
         self._gr_parent_kv = None
         super().initialize_kv_cache(*args, **kwargs)
         gr = GRConfig.from_vllm_config(self.vllm_config)
@@ -245,6 +252,7 @@ class MLUGRModelRunner(MLUModelRunner):
                         width=gr.beam_max_width,
                         max_model_len=self.model_config.max_model_len,
                         group_prompt_attention=True,
+                        prefix_caching=self.vllm_config.cache_config.enable_prefix_caching,
                     )
                 except ValueError as error:
                     logger.info("MLU parent KV requires compatible native KV pages: %s", error)
@@ -381,7 +389,11 @@ class MLUGRModelRunner(MLUModelRunner):
             )
             indices = indices.index_select(0, order)
         self.postprocess_num_computed_tokens(batch)
-        if owner.state.beam_width == 128 and self._parent_kv_admits(owner):
+        parent_pool = self._gr_parent_kv
+        if (
+            owner.state.beam_width == 128
+            or (parent_pool is not None and parent_pool.uses_grouped_prompt_attention)
+        ) and self._parent_kv_admits(owner):
             # The native runner selects the final query even after a cache hit.
             # The incremental Decode reads that request's complete native KV.
             return self.model.compute_logits(native.hidden_states[indices]).contiguous()
@@ -519,11 +531,11 @@ class MLUGRModelRunner(MLUModelRunner):
             if prompt_pages != owner.parent_prompt_pages:
                 assert isinstance(session, MLUGroupedParentKVSession)
                 session.bind_prefix_blocks(self._prompt_block_ids(prompt_pages))
+                owner.parent_prompt_pages = prompt_pages
 
         rows = state.input_ids.numel()
         positions = session.positions(depth)
         with (
-            session.decode(depth, state.parent_ids, state.active_mask),
             set_forward_context(
                 None,
                 self.vllm_config,
@@ -534,7 +546,13 @@ class MLUGRModelRunner(MLUModelRunner):
             ),
             set_sp_forward_context(None, self.vllm_config, rows, clear_sp_context=True),
         ):
-            hidden = self.model(input_ids=state.input_ids, positions=positions)
+            graph = self._gr_decode_graph
+            if graph is None:
+                with session.decode(depth, state.parent_ids, state.active_mask):
+                    hidden = self.model(input_ids=state.input_ids, positions=positions)
+            else:
+                frame = session.decode_context(depth, state.parent_ids, state.active_mask)
+                hidden = graph.run_parent_kv(self.model, state.input_ids, positions, frame, depth)
         logits = self.model.compute_logits(hidden).contiguous()
         self._gr_parent_kv_forwards += 1
         self._gr_parent_kv_rows += rows

@@ -51,8 +51,10 @@ def _join_block_ids(chunks: list[torch.Tensor]) -> torch.Tensor | None:
     return (chunks[0] if len(chunks) == 1 else torch.cat(chunks)).long()
 
 
-def _supports_grouped_prompt_attention(width: int) -> bool:
-    return width == 128 and callable(getattr(_mlu_ops, "flash_attention", None))
+def _supports_grouped_prompt_attention(width: int, *, prefix_caching: bool) -> bool:
+    return (width == 128 or prefix_caching and width in _SUPPORTED_WIDTHS) and callable(
+        getattr(_mlu_ops, "flash_attention", None)
+    )
 
 
 def parent_kv_batch_sizes(
@@ -69,18 +71,17 @@ def parent_kv_batch_sizes(
         or deployment.candidate_width not in (None, fixed_widths)
         or gr.beam_max_decode_steps != CONSTRAINT_TABLE_MAX_DECODE_STEPS
         or configured_constraint_mode(gr) is not ConstraintMode.TABLE
-        or deployment.prefill_graph_enabled
         or (not deployment.mlu_paged_decode and deployment.beam_batch_sizes != (1,))
         or (
             config.cache_config.enable_prefix_caching
-            and not _supports_grouped_prompt_attention(width)
+            and not _supports_grouped_prompt_attention(width, prefix_caching=True)
         )
         or config.scheduler_config.enable_chunked_prefill
         or not config.model_config.enforce_eager
         or config.model_config.max_model_len <= _DECODE_STEPS
         or getattr(config.model_config.hf_config, "vocab_size", None) != _ONEREC_VOCAB_SIZE
         or not callable(getattr(_mlu_ops, "single_query_cached_kv_attn", None))
-        or not supports_onerec_bf16_decode(gr, config, block_size, device)
+        or not supports_onerec_bf16_decode(gr, config, block_size, device, allow_graph=True)
     ):
         return ()
     return tuple(batch for batch in deployment.beam_batch_sizes if batch in _SUPPORTED_BATCHES)
@@ -153,21 +154,24 @@ class MLUParentKVSession:
     def decode(
         self, depth: int, parent_ids: torch.Tensor, active_rows: torch.Tensor
     ) -> AbstractContextManager[None]:
+        return _activate_decode(self.decode_context(depth, parent_ids, active_rows))
+
+    def decode_context(
+        self, depth: int, parent_ids: torch.Tensor, active_rows: torch.Tensor
+    ) -> MLUParentKVDecodeContext:
         geometry = self.geometry
         if depth == _DECODE_STEPS:
             self._inherit(parent_ids)
         stage = geometry.stages[depth - 1]
-        return _activate_decode(
-            MLUParentKVDecodeContext(
-                layer_indices=self.layer_indices,
-                pages=self.pages,
-                block_tables=geometry.block_tables,
-                query_offsets=geometry.query_offsets,
-                context_lengths=stage.lengths,
-                private_slots=stage.slots,
-                active_rows=active_rows,
-                kv_length=stage.max_length,
-            )
+        return MLUParentKVDecodeContext(
+            layer_indices=self.layer_indices,
+            pages=self.pages,
+            block_tables=geometry.block_tables,
+            query_offsets=geometry.query_offsets,
+            context_lengths=stage.lengths,
+            private_slots=stage.slots,
+            active_rows=active_rows,
+            kv_length=stage.max_length,
         )
 
 
@@ -196,6 +200,11 @@ class MLUGroupedParentKVSession:
     def decode(
         self, depth: int, parent_ids: torch.Tensor, active_rows: torch.Tensor
     ) -> AbstractContextManager[None]:
+        return _activate_decode(self.decode_context(depth, parent_ids, active_rows))
+
+    def decode_context(
+        self, depth: int, parent_ids: torch.Tensor, active_rows: torch.Tensor
+    ) -> MLUGroupedParentKVDecodeContext:
         fused = _supports_mlu_short_suffix(self.suffix_kv.shape[-1])
         if depth == _DECODE_STEPS and not fused:
             first_tokens = self.suffix_kv[:, :, :, 0]
@@ -203,24 +212,22 @@ class MLUGroupedParentKVSession:
             global_rows = (local + self.prefix_query_offsets[:-1, None]).flatten().long()
             torch.index_select(first_tokens, 2, global_rows, out=self.gathered_parents)
             first_tokens.copy_(self.gathered_parents)
-        return _activate_decode(
-            MLUGroupedParentKVDecodeContext(
-                native_kv=self.native_kv,
-                layer_indices=self.layer_indices,
-                suffix_kv=self.suffix_kv,
-                prefix_tables=self.prefix_tables,
-                prefix_query_offsets=self.prefix_query_offsets,
-                prefix_kv_offsets=self.prefix_kv_offsets,
-                query_offsets=self.query_offsets,
-                suffix_kv_offsets=(
-                    self.query_offsets if fused or depth == 1 else self.query_offsets * depth
-                ),
-                active_rows=active_rows,
-                width=self.width,
-                max_prompt_length=self.max_prompt_length,
-                depth=depth,
-                parent_ids=parent_ids if fused and depth == _DECODE_STEPS else None,
-            )
+        return MLUGroupedParentKVDecodeContext(
+            native_kv=self.native_kv,
+            layer_indices=self.layer_indices,
+            suffix_kv=self.suffix_kv,
+            prefix_tables=self.prefix_tables,
+            prefix_query_offsets=self.prefix_query_offsets,
+            prefix_kv_offsets=self.prefix_kv_offsets,
+            query_offsets=self.query_offsets,
+            suffix_kv_offsets=(
+                self.query_offsets if fused or depth == 1 else self.query_offsets * depth
+            ),
+            active_rows=active_rows,
+            width=self.width,
+            max_prompt_length=self.max_prompt_length,
+            depth=depth,
+            parent_ids=parent_ids if fused and depth == _DECODE_STEPS else None,
         )
 
 
@@ -266,10 +273,12 @@ class MLUParentKVPool:
         width: int,
         max_model_len: int,
         group_prompt_attention: bool = False,
+        prefix_caching: bool = False,
     ) -> None:
         self._native_kv = _native_prefix_caches(layers, width)
-        self._group_prompt_attention = (
-            group_prompt_attention and _supports_grouped_prompt_attention(width)
+        self.uses_grouped_prompt_attention = (
+            group_prompt_attention
+            and _supports_grouped_prompt_attention(width, prefix_caching=prefix_caching)
         )
         self._layer_indices = {name: index for index, name in enumerate(self._native_kv)}
         sample = next(iter(self._native_kv.values()))[0]
@@ -400,7 +409,7 @@ class MLUParentKVPool:
             or any(not 0 < length <= self._max_prompt for length in lengths)
         ):
             raise ValueError("MLU parent KV Decode received invalid prompt geometry")
-        if self._group_prompt_attention:
+        if self.uses_grouped_prompt_attention:
             return self._begin_grouped(prompt_blocks, lengths)
         geometry = self._reference_geometries.get(lengths)
         if geometry is None:

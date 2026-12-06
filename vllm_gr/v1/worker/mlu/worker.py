@@ -155,6 +155,9 @@ class MLUGRWorker(MLUWorker):
         logger.info("Reserved %d bytes from native KV memory for Beam Decode", workspace)
         return available
 
+    def gr_graph_status(self) -> dict:
+        return self.model_runner.gr_graph_status()
+
     def gr_parent_kv_status(self) -> dict[str, bool | int]:
         return self.model_runner.gr_parent_kv_status()
 

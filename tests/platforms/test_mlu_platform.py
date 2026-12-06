@@ -620,6 +620,17 @@ class ModelRunnerTest(TestCase):
             self.assertEqual(worker.peak_activation_memory, 1024 + workspace)
             spec.assert_called_once()
 
+    def test_worker_exposes_graph_status(self) -> None:
+        from vllm_gr.v1.worker.mlu.worker import MLUGRWorker
+
+        worker = object.__new__(MLUGRWorker)
+        worker.model_runner = Mock()
+        worker.model_runner.gr_graph_status.return_value = {
+            "parent_kv": {"replays_by_depth": {"1": 2, "2": 2}}
+        }
+        self.assertIs(worker.gr_graph_status(), worker.model_runner.gr_graph_status.return_value)
+        worker.model_runner.gr_graph_status.assert_called_once_with()
+
     def test_parent_kv_reserves_automatic_budget_for_native_b1(self) -> None:
         import torch
 
@@ -817,11 +828,12 @@ class ModelRunnerTest(TestCase):
 
         request_ids = ("first", "second", "third", "fourth")
         prompt_lengths = (17, 33, 19, 21)
-        for cached, native_indices, expected_rows in (
-            ((16, 32, 16, 16), (0, 5, 6, 9), (6, 0, 9, 5)),
-            ((0, 32, 16, 0), (0, 21, 38, 41), (38, 0, 41, 21)),
+        for width, cached, native_indices, expected_rows in (
+            (4, (0, 0, 0, 0), (0, 21, 38, 41), (38, 0, 41, 21)),
+            (32, (16, 32, 16, 16), (0, 5, 6, 9), (6, 0, 9, 5)),
+            (128, (0, 32, 16, 0), (0, 21, 38, 41), (38, 0, 41, 21)),
         ):
-            with self.subTest(cached=cached):
+            with self.subTest(width=width, cached=cached):
                 runner = object.__new__(MLUGRModelRunner)
                 prompts = tuple(
                     torch.full((length,), i, dtype=torch.int32)
@@ -831,10 +843,11 @@ class ModelRunnerTest(TestCase):
                     last_stage=SimpleNamespace(request_ids=request_ids),
                     native_prompts=prompts,
                     state=SimpleNamespace(
-                        beam_width=128,
+                        beam_width=width,
                         batch_prefixes=torch.empty((4, 1, 0), dtype=torch.int32),
                     ),
                 )
+                runner._gr_parent_kv = SimpleNamespace(uses_grouped_prompt_attention=True)
                 runner.model = SimpleNamespace(
                     compute_logits=Mock(side_effect=lambda rows: rows + 1)
                 )
@@ -877,6 +890,7 @@ class ModelRunnerTest(TestCase):
                 self.assertIsNone(runner.execute_model_state)
 
                 runner._gr_owner.state.beam_width = 32
+                runner._gr_parent_kv.uses_grouped_prompt_attention = False
                 runner.model.compute_logits.reset_mock()
                 with patch.object(runner, "postprocess_num_computed_tokens"):
                     torch.testing.assert_close(
@@ -1191,11 +1205,18 @@ class ModelRunnerTest(TestCase):
                         self.assertEqual(
                             parent_kv_batch_sizes(gr, config, 16, sentinel.device), (1, 4, 8)
                         )
-                    for width in (4, 16, 32):
-                        with self.subTest(width=width), patch.object(gr, "beam_max_width", width):
+                    for width in (4, 32, 128):
+                        with (
+                            self.subTest(width=width),
+                            patch.object(gr, "beam_max_width", width),
+                            patch.object(gr, "beam_graph_enabled", True),
+                            patch.object(deployment, "prefill_graph_enabled", True),
+                        ):
                             self.assertEqual(
-                                parent_kv_batch_sizes(gr, config, 16, sentinel.device), ()
+                                parent_kv_batch_sizes(gr, config, 16, sentinel.device), (1,)
                             )
+                    with patch.object(gr, "beam_max_width", 16):
+                        self.assertEqual(parent_kv_batch_sizes(gr, config, 16, sentinel.device), ())
                     with patch.object(model.hf_config, "vocab_size", 151936):
                         self.assertEqual(parent_kv_batch_sizes(gr, config, 16, sentinel.device), ())
 

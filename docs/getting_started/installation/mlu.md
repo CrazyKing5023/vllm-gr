@@ -287,17 +287,19 @@ the profile below. The runtime must provide paged single-query Attention.
   `max-model-len`.
 - Batches of one, four, or eight requests. Configure the supported request
   counts with `gr.beam_batch_sizes`.
-- Chunked Prefill, the tiled LM head, GR graphs, and LoRA are disabled.
-  Prefix caching is supported with W128 grouped prompt Attention. Other
-  incremental widths require prefix caching to be disabled.
+- Chunked Prefill, the tiled LM head, and LoRA are disabled. GR Graph is
+  optional and subject to the limits below. Prefix Cache requires grouped prompt
+  Attention and its native flash attention operator at W4, W32, or W128.
 
 The scorer selected by the existing Beam configuration handles requests
 outside this profile and requests that exceed the incremental workspace
 budget.
 
 Each Decode stage runs the model only for the new token in each Beam.
-W128 grouped Attention reads native prompt pages, including pages reused by
-Prefix Cache, and gives each Beam private suffix storage. Other supported
+Grouped Attention reads native prompt pages, including pages reused by
+Prefix Cache, and gives each Beam private suffix storage. With Prefix Cache
+enabled, the worker takes the native final Prefill row in request order and
+refreshes the read-only page IDs from each Decode lease. Other supported
 incremental layouts copy Prefill pages into a workspace and share complete
 pages among the Beams of one request. The second stage inherits the selected
 parent's KV. Complete rankings and cumulative log probabilities can differ
@@ -322,6 +324,15 @@ Tuned graph profiles use BF16 and at most three generation steps.
 Set both graph flags to `false` for native replay outside these profiles.
 Graph capture excludes LM-head projection, candidate selection and private KV
 reorder.
+
+When incremental parent KV Decode is eligible, the graph keys each Decode
+stage by its attention geometry and bound KV storage. Each replay stages
+that dispatch's token IDs, positions, page tables, lengths, parent IDs when
+used, and active mask before launch. Prompt-page preparation and any eager
+parent gather run before replay. Take a worker status snapshot with
+`engine.collective_rpc("gr_graph_status")` before and after repeated
+requests. Verify that both depths increase in each worker's
+`parent_kv.replays_by_depth` counters.
 
 The single-request W4 path caches both suffix steps for up to four exact
 prompt lengths. The packed path caches scorer shapes and reuses fixed device

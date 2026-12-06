@@ -90,8 +90,8 @@ class TestMLUBeamAttention(unittest.TestCase):
     @torch.inference_mode()
     def test_parent_kv_preserves_ragged_prefix_and_reorders_across_page_boundary(self) -> None:
         from vllm_gr.v1.attention.backends.beam_attn_mlu import (
-            MLUParentKVDecodeContext,
             _ACTIVE_DECODE,
+            MLUParentKVDecodeContext,
         )
         from vllm_gr.v1.worker.mlu.parent_kv import MLUParentKVPool
 
@@ -186,7 +186,13 @@ class TestMLUBeamAttention(unittest.TestCase):
 
     @torch.inference_mode()
     def test_grouped_parent_kv_matches_dense_ragged_and_keeps_native_pages(self) -> None:
+        for width in (4, 32, 128):
+            with self.subTest(width=width):
+                self._check_grouped_parent_kv(width)
+
+    def _check_grouped_parent_kv(self, width: int) -> None:
         from vllm_mlu import mlu_config
+
         from vllm_gr.v1.attention.backends.beam_attn_mlu import (
             MLUBeamAttentionImpl,
             _supports_mlu_short_suffix,
@@ -194,7 +200,6 @@ class TestMLUBeamAttention(unittest.TestCase):
         from vllm_gr.v1.worker.mlu.parent_kv import MLUGroupedParentKVSession, MLUParentKVPool
 
         device = torch.device("mlu")
-        width = 128
         lengths = (1, 15, 16, 31)
         blocks = ((4,), (1,), (3,), (0, 2))
         positions = [torch.tensor(row, dtype=torch.int32, device=device) for row in blocks]
@@ -223,6 +228,7 @@ class TestMLUBeamAttention(unittest.TestCase):
             width=width,
             max_model_len=33,
             group_prompt_attention=True,
+            prefix_caching=True,
         )
         session = pool.begin(tuple(positions), lengths)
         self.assertIsInstance(session, MLUGroupedParentKVSession)

@@ -71,6 +71,85 @@ def test_ragged_suffix_replay_reads_current_inputs_and_masks(mlu_device, monkeyp
     assert graph.status()["scoring"]["entries"] == 0
 
 
+@pytest.mark.parametrize("grouped", [False, True])
+@torch.inference_mode()
+def test_parent_kv_graph_refreshes_replay_inputs(mlu_device, grouped):
+    from vllm_gr.v1.attention.backends.beam_attn_mlu import (
+        _ACTIVE_DECODE,
+        MLUGroupedParentKVDecodeContext,
+        MLUParentKVDecodeContext,
+        _activate_decode,
+    )
+    from vllm_gr.v1.worker.mlu.decode_graph import MLUBeamDecodeGraph
+
+    def ints(values):
+        return torch.tensor(values, dtype=torch.int32, device=mlu_device)
+
+    layer_indices = {"layer": 0}
+    shared = ints([11, 21, 31, 41])
+    native = {"layer": (shared, shared)}
+    query_offsets = ints([0, 1, 2, 3, 4])
+    ids = ints([31, 32, 33, 34])
+
+    def forward(*, input_ids, positions):
+        frame = _ACTIVE_DECODE.get()
+        if isinstance(frame, MLUGroupedParentKVDecodeContext):
+            page_ids = frame.prefix_tables[:, 0].repeat_interleave(frame.width).long()
+            values = frame.native_kv["layer"][0][page_ids]
+            values = values + frame.prefix_kv_offsets[1:].repeat_interleave(frame.width)
+            values = values + frame.parent_ids
+        else:
+            values = frame.pages[frame.block_tables[:, 0].long()]
+            values = values + frame.context_lengths + frame.private_slots
+        return torch.where(frame.active_rows, input_ids + positions + values, 0)
+
+    graph = MLUBeamDecodeGraph(mlu_device, forward)
+    try:
+        for step in range(3):
+            positions = ints([15 + step, 16, 31, 32 - step])
+            mask = ints([int(step != 1), 1, 0, int(step != 2)]).bool()
+            if grouped:
+                frame = MLUGroupedParentKVDecodeContext(
+                    native,
+                    layer_indices,
+                    shared,
+                    ints([[step, 0], [3 - step, 2]]),
+                    ints([0, 2, 4]),
+                    ints([0, 15 + step, 32]),
+                    query_offsets,
+                    query_offsets,
+                    mask,
+                    2,
+                    17,
+                    2,
+                    ints([step % 2, 0, 1, (step + 1) % 2]),
+                )
+            else:
+                frame = MLUParentKVDecodeContext(
+                    layer_indices,
+                    shared,
+                    ints([[step], [1], [2], [3 - step]]),
+                    query_offsets,
+                    ints([16 + step, 16, 32, 32 - step]),
+                    ints([step, 8, 16, 24 - step]),
+                    mask,
+                    32,
+                )
+            ids.add_(step)
+            with _activate_decode(frame):
+                expected = forward(input_ids=ids, positions=positions)
+            actual = graph.run_parent_kv(forward, ids, positions, frame, 2)
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        assert graph.status()["parent_kv"] == {
+            "entries": 1,
+            "captures_by_depth": {"2": 1},
+            "replays_by_depth": {"2": 3},
+        }
+    finally:
+        graph.close()
+    assert graph.status()["parent_kv"]["entries"] == 0
+
+
 @torch.inference_mode()
 def test_prefill_graph_separates_batch_sizes_at_equal_max_lengths(mlu_device, monkeypatch):
     from vllm_mlu.v1.attention.backends.tmo_flash_attn import TMOChunkFlashAttentionMetadata

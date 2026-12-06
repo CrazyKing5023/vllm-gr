@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from collections import Counter, OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import torch
@@ -15,6 +15,9 @@ from vllm_mlu.compilation.mlu_graph import preserve_pinned_memory
 
 from vllm_gr.v1.attention.backends.beam_attn_mlu import (
     _ACTIVE_DECODE,
+    MLUGroupedParentKVDecodeContext,
+    MLUParentKVDecodeContext,
+    _activate_decode,
     _PackedSuffixContext,
     _PagedSuffixContext,
     _RaggedPackedSuffixContext,
@@ -29,6 +32,9 @@ _MAX_PROMPT_LENGTHS = 4
 # Four different prompt lengths can each have a full and a remainder wave
 # at both suffix depths. Keep one warmed batch resident across requests.
 _MAX_SCORING_SHAPES = 16
+_MAX_PARENT_KV_SHAPES = 8
+
+_ParentKVFrame = MLUParentKVDecodeContext | MLUGroupedParentKVDecodeContext
 
 
 @dataclass(slots=True)
@@ -51,6 +57,54 @@ class _ScoringReplay:
     # In paged scoring these bindings include per-shape block and offset
     # tensors that would otherwise be released when the capture scope exits.
     bindings: _PagedSuffixContext | _PackedSuffixContext | _RaggedPackedSuffixContext
+
+
+@dataclass(slots=True)
+class _ParentKVReplay:
+    graph: torch.mlu.MLUGraph
+    input_ids: torch.Tensor
+    positions: torch.Tensor
+    frame: _ParentKVFrame
+    hidden: torch.Tensor
+    forward: Callable[..., torch.Tensor]
+
+
+def _tensor_layout(tensor: torch.Tensor) -> tuple:
+    return (tensor.shape, tensor.stride(), tensor.dtype, tensor.device)
+
+
+def _parent_kv_bindings(frame: _ParentKVFrame) -> tuple[tuple, dict[str, torch.Tensor]]:
+    # Graphs borrow the KV payload from the runner's pool. All other tensors
+    # are rebound to owned staging so request and Decode metadata may change.
+    bindings = {"active_rows": frame.active_rows, "query_offsets": frame.query_offsets}
+    if isinstance(frame, MLUGroupedParentKVDecodeContext):
+        bindings.update(
+            prefix_tables=frame.prefix_tables,
+            prefix_query_offsets=frame.prefix_query_offsets,
+            prefix_kv_offsets=frame.prefix_kv_offsets,
+            suffix_kv_offsets=frame.suffix_kv_offsets,
+        )
+        if frame.parent_ids is not None:
+            bindings["parent_ids"] = frame.parent_ids
+        pool = frame.suffix_kv
+        geometry = (id(frame.native_kv), frame.width, frame.max_prompt_length)
+    else:
+        bindings.update(
+            block_tables=frame.block_tables,
+            context_lengths=frame.context_lengths,
+            private_slots=frame.private_slots,
+        )
+        pool = frame.pages
+        geometry = (frame.kv_length,)
+    layout = (
+        type(frame),
+        id(frame.layer_indices),
+        pool.data_ptr(),
+        _tensor_layout(pool),
+        geometry,
+        tuple((name, _tensor_layout(value)) for name, value in bindings.items()),
+    )
+    return layout, bindings
 
 
 def _scoring_layout(
@@ -101,6 +155,9 @@ class MLUBeamDecodeGraph:
         self._capture_stream = torch.mlu.Stream(device=device)
         self._entries: OrderedDict[int, dict[int, _DecodeReplay]] = OrderedDict()
         self._scoring: OrderedDict[tuple, _ScoringReplay] = OrderedDict()
+        self._parent_kv: OrderedDict[tuple, _ParentKVReplay] = OrderedDict()
+        self._parent_kv_captures = Counter[int]()
+        self._parent_kv_replays = Counter[int]()
         self._pending_scoring: OrderedDict[tuple, Hashable] = OrderedDict()
         self._native_scoring: MLUBeamPrefillGraph | None = None
         self._replayed: Counter[tuple[int, int]] = Counter()
@@ -236,6 +293,65 @@ class MLUBeamDecodeGraph:
         self._scoring_replays += 1
         return entry.hidden
 
+    def run_parent_kv(
+        self,
+        forward: Callable[..., torch.Tensor],
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        frame: _ParentKVFrame,
+        depth: int,
+    ) -> torch.Tensor:
+        """Replay the model forward after eager page preparation and inheritance."""
+        layout, bindings = _parent_kv_bindings(frame)
+        signature = (
+            id(forward),
+            depth,
+            layout,
+            _tensor_layout(input_ids),
+            _tensor_layout(positions),
+        )
+        entry = self._parent_kv.get(signature)
+        if entry is None:
+            stream = torch.mlu.current_stream(self._device)
+            if len(self._parent_kv) == _MAX_PARENT_KV_SHAPES:
+                stream.synchronize()
+                _, victim = self._parent_kv.popitem(last=False)
+                victim.graph.reset()
+                self._evictions += 1
+            # These forwards only write the current private slot. Prompt KV
+            # and the first suffix slot used by Decode 2 remain untouched.
+            with _activate_decode(frame):
+                forward(input_ids=input_ids, positions=positions)
+            static_ids = input_ids.clone()
+            static_positions = positions.clone()
+            static_frame = replace(
+                frame, **{name: value.clone() for name, value in bindings.items()}
+            )
+            graph = torch.mlu.MLUGraph()
+            self._capture_stream.wait_stream(stream)
+            with (
+                preserve_pinned_memory(),
+                torch.mlu.graph(graph, stream=self._capture_stream),
+                _activate_decode(static_frame),
+            ):
+                hidden = forward(input_ids=static_ids, positions=static_positions)
+            stream.wait_stream(self._capture_stream)
+            entry = self._parent_kv[signature] = _ParentKVReplay(
+                graph, static_ids, static_positions, static_frame, hidden, forward
+            )
+            self._captures += 1
+            self._parent_kv_captures[depth] += 1
+        else:
+            entry.input_ids.copy_(input_ids)
+            entry.positions.copy_(positions)
+            for name, value in bindings.items():
+                getattr(entry.frame, name).copy_(value)
+            self._parent_kv.move_to_end(signature)
+        entry.graph.replay()
+        self._replays += 1
+        self._parent_kv_replays[depth] += 1
+        return entry.hidden
+
     def run_native_scoring(
         self,
         forward: Callable[..., torch.Tensor],
@@ -265,6 +381,11 @@ class MLUBeamDecodeGraph:
                 "captures": self._scoring_captures,
                 "replays": self._scoring_replays,
             },
+            "parent_kv": {
+                "entries": len(self._parent_kv),
+                "captures_by_depth": {str(k): v for k, v in self._parent_kv_captures.items()},
+                "replays_by_depth": {str(k): v for k, v in self._parent_kv_replays.items()},
+            },
             "native_scoring": (
                 self._native_scoring.status() if self._native_scoring is not None else {}
             ),
@@ -281,10 +402,13 @@ class MLUBeamDecodeGraph:
         self._pending_scoring.clear()
         if self._native_scoring is not None:
             self._native_scoring.close()
-        if self._entries or self._scoring:
+        if self._entries or self._scoring or self._parent_kv:
             torch.mlu.current_stream(self._device).synchronize()
         for length in tuple(self._entries):
             self._release(length)
         for entry in self._scoring.values():
             entry.graph.reset()
         self._scoring.clear()
+        for entry in self._parent_kv.values():
+            entry.graph.reset()
+        self._parent_kv.clear()
