@@ -187,10 +187,12 @@ step. Independent candidate widths are available with a constraint table.
 A dynamic-width request uses a matching prefix of its configured schedule and
 supports one to three effective steps. Fixed-width unconstrained generation on
 Ascend supports up to six steps, subject to the model's KV reorder capacity.
-CUDA has no corresponding six-step limit. A constraint table requires exactly
-three effective steps on either device. Ascend SID-stage vocabulary execution
-also supports at most three steps. See the [device compatibility guide](../user_guide/feature_compatibility.md)
-for related features.
+CUDA and MLU fixed-width unconstrained requests can use a higher configured
+generation capacity. On MLU, this selects native full-sequence replay.
+A constraint table requires exactly three effective steps. Ascend SID-stage
+vocabulary execution also supports at most three steps. See the
+[device compatibility guide](../user_guide/feature_compatibility.md) for related
+features.
 
 ## Asynchronous scheduling
 
@@ -209,7 +211,8 @@ or the [Ascend quickstart](../getting_started/quickstart.md#ascend).
   Ascend has separate Decode graph settings.
 - MLU admits the configured batch sizes from 1 through 8. Configuring more
   than one prompt per batch automatically selects paged Decode for an
-  eligible BF16 Qwen3 deployment at W4, W32, or W128.
+  eligible BF16 Qwen3 deployment at W4, W32, or W128 and up to three steps.
+  Other admitted width, step, and FP16 profiles use native replay.
 - `max-num-seqs` must cover the number of prompts in the Beam batch. For
   example, two prompts at width 128 count as two requests for this check.
 - `max-num-batched-tokens` must cover the total prompt tokens at Prefill.

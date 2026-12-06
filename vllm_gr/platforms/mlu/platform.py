@@ -23,6 +23,7 @@ from vllm_gr.config import (
 from vllm_gr.config.models import (
     CONSTRAINT_TABLE_MAX_DECODE_STEPS,
     GRConfig,
+    MAX_BEAM_WIDTH,
     SUPPORTED_BEAM_BATCH_SIZES,
     configured_constraint_mode,
     resolve_candidate_width,
@@ -42,10 +43,22 @@ if TYPE_CHECKING:
 
 _WIDE_BEAM_WIDTHS = (32, 128)
 _PAGED_BEAM_WIDTHS = (4, *_WIDE_BEAM_WIDTHS)
-_SUPPORTED_BEAM_WIDTHS = (1, *_PAGED_BEAM_WIDTHS)
+_SPECIALIZED_BEAM_WIDTHS = (1, *_PAGED_BEAM_WIDTHS)
 _GRAPH_BEAM_WIDTH = 4
 _GRAPH_MAX_MODEL_LEN = 256
 _WIDE_GRAPH_MAX_MODEL_LEN = 1024
+
+
+def requires_native_beam_replay(
+    width: int, max_batch_size: int, max_decode_steps: int, dtype: object
+) -> bool:
+    """Use native full-sequence scoring outside the specialized BF16 layouts."""
+    return (
+        str(dtype) != "torch.bfloat16"
+        or max_decode_steps > CONSTRAINT_TABLE_MAX_DECODE_STEPS
+        or width not in _SPECIALIZED_BEAM_WIDTHS
+        or (width == 1 and max_batch_size > 1)
+    )
 
 
 class MLUGRPlatform(GRPlatform, MLUPlatform):
@@ -85,24 +98,33 @@ class MLUGRPlatform(GRPlatform, MLUPlatform):
         deployment = gr.deployment
         batch_sizes = deployment.beam_batch_sizes
         max_batch_size = max(batch_sizes)
-        paged_decode = deployment.mlu_paged_decode or (width is not None and max_batch_size > 1)
-        if paged_decode and (
-            width not in _PAGED_BEAM_WIDTHS or config.model_config.hf_config.model_type != "qwen3"
-        ):
-            supported = ", ".join(map(str, _PAGED_BEAM_WIDTHS))
-            raise ValueError(
-                f"gr.mlu_paged_decode requires a Qwen3 Beam profile with W in {supported}"
-            )
         table = runtime_constraint_table(gr)
         if (
             width is None
             and gr.attention_backend is not GRAttentionBackend.CUSTOM
             and table is None
             and not deployment.mlu_streaming_head
+            and not deployment.mlu_paged_decode
         ):
             return
-        if width is None or width not in _SUPPORTED_BEAM_WIDTHS:
-            raise ValueError(f"MLU GR requires a fixed Beam width in {_SUPPORTED_BEAM_WIDTHS}")
+        if width is None or not 1 <= width <= MAX_BEAM_WIDTH:
+            raise ValueError(
+                f"MLU GR requires a fixed Beam capacity between 1 and {MAX_BEAM_WIDTH}"
+            )
+        native_replay = requires_native_beam_replay(
+            width, max_batch_size, gr.beam_max_decode_steps, config.model_config.dtype
+        )
+        paged_decode = deployment.mlu_paged_decode or (not native_replay and max_batch_size > 1)
+        if paged_decode and (
+            native_replay
+            or width not in _PAGED_BEAM_WIDTHS
+            or config.model_config.hf_config.model_type != "qwen3"
+        ):
+            supported = ", ".join(map(str, _PAGED_BEAM_WIDTHS))
+            raise ValueError(
+                "gr.mlu_paged_decode requires a Qwen3 Beam profile with BF16, "
+                f"up to three steps, and W in {supported}"
+            )
         unconstrained = configured_constraint_mode(gr) is ConstraintMode.NONE
         if not unconstrained:
             candidate_width = resolve_candidate_width(gr)
@@ -125,6 +147,7 @@ class MLUGRPlatform(GRPlatform, MLUPlatform):
         quantization = getattr(config.model_config, "quantization", None)
         if deployment.mlu_streaming_head and (
             unconstrained
+            or native_replay
             or width not in _WIDE_BEAM_WIDTHS
             or tp != 1
             or quantization is not None
@@ -138,19 +161,18 @@ class MLUGRPlatform(GRPlatform, MLUPlatform):
             tp not in (1, 2)
             or (tp > 1 and quantization is not None)
             or quantization not in (None, "awq_mlu")
+            or str(config.model_config.dtype) != "torch.bfloat16"
             or config.model_config.hf_config.model_type != "qwen3"
             or max_batch_size > 1
             or gr.beam_graph_enabled
         ):
             raise ValueError(
-                "MLU GR TP=2 and AWQ each require a single-request eager Qwen3 profile"
+                "MLU GR TP=2 and AWQ each require a single-request BF16 eager Qwen3 profile"
             )
-        if not 1 <= gr.beam_max_decode_steps <= CONSTRAINT_TABLE_MAX_DECODE_STEPS or (
-            not unconstrained and gr.beam_max_decode_steps != CONSTRAINT_TABLE_MAX_DECODE_STEPS
-        ):
-            raise ValueError(
-                "MLU GR supports up to three stages and requires three for Catalog Beam"
-            )
+        if gr.beam_max_decode_steps < 1:
+            raise ValueError("MLU GR requires at least one Beam generation step")
+        if not unconstrained and gr.beam_max_decode_steps != CONSTRAINT_TABLE_MAX_DECODE_STEPS:
+            raise ValueError("MLU GR Catalog Beam requires three generation steps")
         if gr.beam_worker_decision is not True:
             raise ValueError("MLU GR requires Worker Beam decisions")
         result_width = deployment.result_width
@@ -162,7 +184,9 @@ class MLUGRPlatform(GRPlatform, MLUPlatform):
             raise ValueError("MLU GR requires CUSTOM Beam attention")
         if deployment.prefill_graph_enabled and not gr.beam_graph_enabled:
             raise ValueError("MLU GR Prefill graphs require GR Decode graphs")
-        graph_attention = paged_decode or (width == _GRAPH_BEAM_WIDTH and max_batch_size == 1)
+        graph_attention = not native_replay and (
+            paged_decode or (width == _GRAPH_BEAM_WIDTH and max_batch_size == 1)
+        )
         graph_max_model_len = (
             _WIDE_GRAPH_MAX_MODEL_LEN
             if width in _WIDE_BEAM_WIDTHS and paged_decode
@@ -178,16 +202,18 @@ class MLUGRPlatform(GRPlatform, MLUPlatform):
                 "on a Qwen3 profile "
                 f"and max-model-len <= {graph_max_model_len}"
             )
+        dtype = str(config.model_config.dtype)
         if (
             not config.use_v2_model_runner
             or not config.model_config.enforce_eager
-            or str(config.model_config.dtype) != "torch.bfloat16"
+            or dtype not in ("torch.bfloat16", "torch.float16")
             or gr.beam_sid_stage_vocab
             or deployment.head_slice != 0
-            or config.cache_config.cache_dtype not in ("auto", "bfloat16")
+            or config.cache_config.cache_dtype not in ("auto", dtype.removeprefix("torch."))
         ):
             raise ValueError(
-                "MLU GR requires BF16 ModelRunner V2 with native eager mode and the full logits head"
+                "MLU GR requires BF16 or FP16 ModelRunner V2 with matching KV dtype, "
+                "native eager mode, and the full logits head"
             )
         decode_rows = max_batch_size * width
         if config.scheduler_config.max_num_batched_tokens < decode_rows:
@@ -242,7 +268,7 @@ class MLUGRPlatform(GRPlatform, MLUPlatform):
                 )
         if (
             width is None
-            or width not in _SUPPORTED_BEAM_WIDTHS
+            or not 1 <= width <= MAX_BEAM_WIDTH
             or params.beam_width != width
             or not 1 <= params.max_tokens <= gr.beam_max_decode_steps
             or (not unconstrained and params.max_tokens != CONSTRAINT_TABLE_MAX_DECODE_STEPS)
@@ -267,8 +293,8 @@ class MLUGRPlatform(GRPlatform, MLUPlatform):
     def create_constraint_backend(self, table, *, device, dtype, max_rows, max_top_k):
         from vllm_gr.constraints.mlu_backend import MLUConstraintBackend
 
-        if str(dtype) != "torch.bfloat16":
-            raise ValueError("MLU GR constraint selection requires BF16 model logits")
+        if str(dtype) not in ("torch.bfloat16", "torch.float16"):
+            raise ValueError("MLU GR constraint selection requires BF16 or FP16 model logits")
         return MLUConstraintBackend(table, device=device, max_rows=max_rows, max_top_k=max_top_k)
 
     @classmethod

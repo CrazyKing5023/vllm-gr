@@ -12,6 +12,7 @@ from vllm_mlu.v1.worker.gpu_worker import MLUWorker
 
 from vllm_gr.config import GRConfig
 from vllm_gr.platforms import get_current_gr_platform, install_gr_platform_on_worker
+from vllm_gr.platforms.mlu.platform import requires_native_beam_replay
 from vllm_gr.v1.worker.hot_update import reload_trie
 
 logger = init_logger(__name__)
@@ -72,7 +73,15 @@ class MLUGRWorker(MLUWorker):
         from .parent_kv import MLUParentKVPool, parent_kv_batch_sizes
 
         max_batch = max(gr.deployment.beam_batch_sizes)
-        if max_batch == 1 and not uses_native_decode(width) and not gr.deployment.mlu_paged_decode:
+        native_replay = requires_native_beam_replay(
+            width, max_batch, gr.beam_max_decode_steps, self.model_config.dtype
+        )
+        if (
+            not native_replay
+            and max_batch == 1
+            and not uses_native_decode(width)
+            and not gr.deployment.mlu_paged_decode
+        ):
             block_size = getattr(self.cache_config, "block_size", None)
             if block_size is None or not parent_kv_batch_sizes(
                 gr, self.vllm_config, block_size, self.device
@@ -80,7 +89,9 @@ class MLUGRWorker(MLUWorker):
                 return available
         specs = self.get_kv_cache_spec()
         max_model_len = self.model_config.max_model_len
-        if max_batch > 1:
+        if native_replay:
+            workspace = MLUNativeBeamDecode.estimate_device_bytes(specs, max_model_len)
+        elif max_batch > 1:
             workspace = MLUBatchedNativeBeamDecode.estimate_batched_device_bytes(
                 specs,
                 width,
@@ -103,7 +114,7 @@ class MLUGRWorker(MLUWorker):
             workspace = MLUPagedBeamKVPool.estimate_device_bytes(specs, width, max_model_len)
         else:
             workspace = 0
-        if specs:
+        if specs and not native_replay:
             spec = next(iter(specs.values()))
             if str(spec.dtype) == "torch.bfloat16":
                 if supports_long_shared_tail(gr, self.vllm_config, spec.block_size, self.device):

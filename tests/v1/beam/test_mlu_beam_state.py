@@ -394,6 +394,26 @@ class TestMLUBeamState(unittest.TestCase):
                 [(0, 1 if item == 0 else 0, 0)] * _WIDTH,
             )
 
+    def test_fixed_unconstrained_finish_keeps_all_long_history(self) -> None:
+        width = 8
+        steps = 7
+        state = MLUBeamState(
+            device=torch.device("cpu"), beam_width=width, temperature=1.0, steps=steps
+        )
+        logits = torch.arange(16, dtype=torch.float16).view(1, -1)
+        self.assertIsNone(state.advance(logits, None, item_index=0))
+        for _ in range(steps - 2):
+            self.assertIsNone(state.advance(logits.expand(width, -1), None, item_index=0))
+        result = state.finish(
+            logits.expand(width, -1), None, BeamOutputOptions(1, False, True, True), item_index=0
+        )
+        assert not isinstance(result, BeamBatchFailure)
+        (sequence,) = result[0]
+        self.assertEqual(sequence.token_ids, (15,) * steps)
+        self.assertEqual(sequence.parent_beam_indices, (0,) * steps)
+        expected = logits.float().log_softmax(dim=1)[0, -1].item() * steps
+        self.assertAlmostEqual(sequence.cumulative_logprob, expected, places=6)
+
     def test_unconstrained_selection_uses_full_vocabulary_scores(self) -> None:
         logits = torch.tensor([[1, 6, 6, 5, float("-inf")]], dtype=torch.bfloat16)
         logprob = float(torch.log_softmax(logits.float()[0] / 0.5, dim=0)[1])

@@ -95,24 +95,56 @@ the device. The full model vocabulary participates in normalization. Stable
 sorting preserves canonical token order on ties, and an explicit validity
 mask represents available catalog entries independently of the score.
 
-Use three effective generation steps with a Catalog and choose the deployment's
-maximum Beam width from `1`, `4`, `32` and `128`. Requests can set
+Use three effective generation steps with a Catalog. The deployment admits
+maximum Beam widths from 1 through 1024. Requests can set
 `dynamic_beam_widths` and `per_parent_beam_widths` to vary the retained width
 and candidate width by stage, within the configured capacities. Set
 `gr.constraint_table.max_top_k` to cover the request's effective candidate
-width. An underfilled catalog can return fewer valid results. Set
-`gr.constraint_mode: none` to search the full vocabulary for one to three
-steps without loading a Catalog. Configure
+width. Set `max-logprobs` to at least the configured candidate width,
+including when it exceeds the default of 128. An underfilled catalog can
+return fewer valid results. Set
+`gr.constraint_mode: none` to search the full vocabulary. For a fixed Beam
+width, `gr.max_decode_steps` sets the capacity for unconstrained generation,
+including requests longer than three steps. Dynamic retained and per-parent
+width schedules support up to three steps. Configure
 the native batch token budget for the physical Decode rows and available KV
 memory. Validate correctness and memory for each model and width before
 deployment.
 
+Native scoring supports BF16 and FP16 with ModelRunner V2 eager execution and
+a matching KV dtype or `kv-cache-dtype: auto`. FP16, widths outside 1/4/32/128,
+and deployments configured for more than three generation steps use native
+full-sequence replay. Replay reuses one scratch KV cache and scores each
+request in caller order. These profiles use the full logits head. Set both
+width lists when changing the packaged width or switching to a one-entry
+fixed-width schedule. For example, a fixed-width, catalog-free FP16
+deployment can use:
+
+```yaml
+dtype: float16
+kv-cache-dtype: auto
+enforce-eager: true
+attention-config:
+  backend: CUSTOM
+gr:
+  constraint_mode: none
+  beam_width: [8]
+  candidate_width: [8]
+  max_decode_steps: 7
+  head_slice: 0
+  beam_graph_enabled: false
+  prefill_graph_enabled: false
+```
+
+Set `VLLM_USE_V2_MODEL_RUNNER=1` before starting vLLM with this configuration.
+
 ## Atomic Beam batches
 
-For W4, W32 and W128, set `gr.beam_batch_sizes: [1, 2, 4]`. Add entries
-up to `8` for larger batches. Eligible MLU deployments select paged Decode
-automatically. The native Prefill runs for the full batch and records cache
-progress. Eligible OneRec requests use
+Set `gr.beam_batch_sizes: [1, 2, 4]` and add entries up to `8` for larger
+batches. BF16 Qwen3 deployments at W4, W32 or W128 with up to three
+generation steps select paged Decode automatically for configured
+multi-prompt batches. W1 multi-prompt batches use native replay. The native
+Prefill runs for the full batch and records cache progress. Eligible OneRec requests use
 [incremental parent KV Decode](#incremental-parent-kv-decode).
 For the existing paged scorer, root scores use single-request cold geometry.
 Each Decode stage seeds one native prefix per prompt and packs compatible
@@ -201,13 +233,12 @@ two and four prompts per call. The reply contains standard Beam columns.
 
 ## Paged Beam Decode
 
-The MLU platform selects shared paged KV for Beam Decode when
+The MLU platform selects shared paged KV for BF16 Qwen3 Beam Decode
+with a maximum width of 4, 32, or 128 and up to three configured steps when
 `gr.beam_batch_sizes` includes a size greater than one. For a B1-only
-deployment, set `gr.mlu_paged_decode: true` to select the paged scorer.
-The setting defaults to `false` for B1-only deployments. Paged Decode
-supports maximum widths of 4, 32, or 128 on the Qwen3 architecture, including
-OneRec. Use BF16,
-`VLLM_USE_V2_MODEL_RUNNER=1`, and native `enforce-eager: true`.
+deployment in this profile, set `gr.mlu_paged_decode: true` to select the
+paged scorer. The setting defaults to `false` for B1-only deployments.
+Use `VLLM_USE_V2_MODEL_RUNNER=1` and native `enforce-eager: true`.
 
 W4 reads the prompt and retained private suffix in one attention call.
 For W32 and W128, each stage builds the cold reference prefix once, with
@@ -287,8 +318,10 @@ graphs, and set `gr.prefill_graph_enabled: true` to add Prefill graphs. Use
 BF16 and a Qwen3 architecture. With paged Decode, W32 and W128 support
 `max-model-len` up to 1024. W4 supports up to 256 with paged Decode or
 the single-request private-KV path.
-Set both graph flags to `false` for the eager profile. The graph captures
-exclude LM-head projection, candidate selection and private KV reorder.
+Tuned graph profiles use BF16 and at most three generation steps.
+Set both graph flags to `false` for native replay outside these profiles.
+Graph capture excludes LM-head projection, candidate selection and private KV
+reorder.
 
 The single-request W4 path caches both suffix steps for up to four exact
 prompt lengths. The packed path caches scorer shapes and reuses fixed device

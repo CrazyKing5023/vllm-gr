@@ -27,6 +27,7 @@ from vllm_gr.config.models import (
 from vllm_gr.constraints.mlu_backend import MLUConstraintBackend
 from vllm_gr.constraints.versioned_table import current_backend
 from vllm_gr.platforms import fence_attention_selection_cache
+from vllm_gr.platforms.mlu.platform import requires_native_beam_replay
 from vllm_gr.v1.attention.backends.beam_attn_mlu import MLUPagedBeamKVPool
 from vllm_gr.v1.beam.batch_contracts import (
     BeamBatchFailure,
@@ -105,7 +106,7 @@ class _BeamOwner:
 
 
 class MLUGRModelRunner(MLUModelRunner):
-    """Keep native Prefill and execute the two GR Decode forwards."""
+    """Keep native Prefill and dispatch each GR Decode forward."""
 
     _gr_ready = False
     _gr_pending_stage_sample = False
@@ -188,7 +189,14 @@ class MLUGRModelRunner(MLUModelRunner):
         if tuple(self.kernel_block_sizes) != (block_size,):
             raise RuntimeError("MLU Beam requires one native kernel block per scheduler block")
         max_batch = max(gr.deployment.beam_batch_sizes)
-        if max_batch > 1:
+        native_replay = requires_native_beam_replay(
+            gr.beam_max_width, max_batch, gr.beam_max_decode_steps, self.model_config.dtype
+        )
+        if native_replay:
+            self._gr_attention_execution = MLUNativeBeamDecode(
+                layers, block_size, self.model_config.max_model_len
+            )
+        elif max_batch > 1:
             self._gr_attention_execution = MLUBatchedNativeBeamDecode(
                 layers,
                 block_size,
@@ -216,13 +224,18 @@ class MLUGRModelRunner(MLUModelRunner):
         else:
             self._gr_attention_execution = MLUBeamKVPool(layers, width=gr.beam_max_width)
         if (
-            gr.beam_max_width == 128
+            not native_replay
+            and gr.beam_max_width == 128
             and spec.dtype == torch.bfloat16
             and isinstance(self._gr_attention_execution, MLUNativeBeamDecode)
             and supports_long_shared_tail(gr, self.vllm_config, block_size, self.device)
         ):
             self._gr_attention_execution.long_shared_tail_enabled = True
-        if self._gr_parent_kv_budget_available and spec.dtype == torch.bfloat16:
+        if (
+            not native_replay
+            and self._gr_parent_kv_budget_available
+            and spec.dtype == torch.bfloat16
+        ):
             batch_sizes = parent_kv_batch_sizes(gr, self.vllm_config, block_size, self.device)
             if batch_sizes:
                 try:
@@ -334,8 +347,10 @@ class MLUGRModelRunner(MLUModelRunner):
             if isinstance(request.prefill_token_ids, np.ndarray):
                 request.prefill_token_ids = request.prefill_token_ids.tolist()
         pool = self._gr_attention_execution
-        if isinstance(pool, MLUNativeBeamDecode) and not isinstance(
-            pool, MLUBatchedNativeBeamDecode
+        if (
+            isinstance(pool, MLUNativeBeamDecode)
+            and not isinstance(pool, MLUBatchedNativeBeamDecode)
+            and len(scheduled.scheduled_new_reqs) == 1
         ):
             cached = scheduled.scheduled_new_reqs[0].num_computed_tokens
         else:
@@ -370,8 +385,10 @@ class MLUGRModelRunner(MLUModelRunner):
             # The native runner selects the final query even after a cache hit.
             # The incremental Decode reads that request's complete native KV.
             return self.model.compute_logits(native.hidden_states[indices]).contiguous()
-        if isinstance(pool, MLUBatchedNativeBeamDecode):
-            # Native Prefill can choose a different BF16 kernel for ragged
+        if isinstance(pool, MLUNativeBeamDecode) and (
+            len(request_ids) > 1 or isinstance(pool, MLUBatchedNativeBeamDecode)
+        ):
+            # Native Prefill can choose a different kernel for ragged
             # batches and cache hits. Calibrate root scores in each prompt's
             # cold geometry after recording the native cache progress.
             return torch.cat(
@@ -437,6 +454,10 @@ class MLUGRModelRunner(MLUModelRunner):
                 scorer=scorer,
             )
         elif isinstance(pool, MLUNativeBeamDecode):
+            if state.batch_size > 1:
+                return pool.score_serial_batch(
+                    self, owner.native_prompts, state.batch_prefixes, state.active_counts
+                )
             if not owner.native_prompts:
                 raise RuntimeError("MLU native Beam Decode requires the admitted prompt")
             prompt = owner.native_prompts[0]

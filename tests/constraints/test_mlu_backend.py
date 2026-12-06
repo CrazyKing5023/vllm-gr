@@ -141,12 +141,19 @@ class TestMLUConstraintBackend(unittest.TestCase):
         self.assertEqual(actual.valid_mask.dtype, torch.bool)
 
     def test_step_zero_stable_cutoff_and_full_vocabulary_scores(self) -> None:
-        logits = torch.full((2, _VOCAB_SIZE), -8.0, dtype=torch.bfloat16)
-        logits[:, [0, 1, _HIGH_TOKEN]] = 2
-        logits[:, 7] = 10  # A high-scoring illegal token still enters the denominator.
-        self._check_selection(
-            logits, [[-1, -1, -1], [4, 3, 2]], torch.tensor([0.0, 2.0]), 0, 2, [[0, 1], [0, 1]]
-        )
+        for dtype in (torch.bfloat16, torch.float16):
+            with self.subTest(dtype=dtype):
+                logits = torch.full((2, _VOCAB_SIZE), -8.0, dtype=dtype)
+                logits[:, [0, 1, _HIGH_TOKEN]] = 2
+                logits[:, 7] = 10  # A high-scoring illegal token still enters the denominator.
+                self._check_selection(
+                    logits,
+                    [[-1, -1, -1], [4, 3, 2]],
+                    torch.tensor([0.0, 2.0]),
+                    0,
+                    2,
+                    [[0, 1], [0, 1]],
+                )
 
     def test_multi_trie_keeps_overlapping_prefixes_isolated_at_every_step(self) -> None:
         tokenizer = SimpleNamespace(convert_tokens_to_ids=lambda tokens: list(map(int, tokens)))
@@ -241,6 +248,31 @@ class TestMLUConstraintBackend(unittest.TestCase):
         metadata = self._metadata([[0, 2, -1]], torch.ones(1), 2, 1)
         wide_catalog_logits = torch.zeros((1, _VOCAB_SIZE), device=self.device)
         self.assertIsNone(self.backend.select_single_child_admitted(wide_catalog_logits, metadata))
+
+    def test_compact_fp16_terminal_scores_over_full_vocabulary(self) -> None:
+        vocab_size = 8195
+        tokenizer = SimpleNamespace(convert_tokens_to_ids=lambda tokens: list(map(int, tokens)))
+        table = ConstraintTableArtifactCompiler(
+            tokenizer, vocab_size, tokenizer_digest="sha256:" + "0" * 64
+        ).compile_tries([compile_relations_json([["1", "2", "4"]])])
+        backend = MLUConstraintBackend(table, device=self.device, max_rows=2, max_top_k=1)
+        self.addCleanup(backend.close)
+        logits = torch.zeros((2, vocab_size), dtype=torch.float16)
+        logits[:, 4] = 2.25
+        logits[0, -1] = 9.5  # The illegal high logit affects the full-vocabulary denominator.
+        logits[1, -1] = float("inf")
+        reference = torch.log_softmax(logits[0].float(), dim=0)[4]
+        metadata = self._metadata([[1, 2, -1]] * 2, torch.ones(1), 2, 1)
+        result = backend.select_single_child_admitted(
+            logits.to(self.device), metadata, unscaled=True
+        )
+        assert result is not None
+        output, invalid_rows = result
+        torch.testing.assert_close(
+            output.token_ids.cpu().flatten(), torch.tensor([4, 4], dtype=torch.int32)
+        )
+        torch.testing.assert_close(output.logprobs[0, 0].cpu(), reference, rtol=0, atol=2e-6)
+        torch.testing.assert_close(invalid_rows.cpu(), torch.tensor([False, True]))
 
     def test_step_one_sparse_invalid_and_missing_prefixes(self) -> None:
         prefixes = [[token, -1, -1] for token in (0, 1, _HIGH_TOKEN, 3, -1, _VOCAB_SIZE)]

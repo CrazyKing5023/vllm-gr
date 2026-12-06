@@ -43,8 +43,8 @@ class MLUBeamState:
             raise ValueError("Beam width and batch size must be positive")
         if isinstance(trie_id, tuple) and len(trie_id) != batch_size:
             raise ValueError("MLU Beam requires one Trie selector per request")
-        if type(steps) is not int or not 1 <= steps <= CONSTRAINT_TABLE_MAX_DECODE_STEPS:
-            raise ValueError(f"MLU Beam steps must be in [1, {CONSTRAINT_TABLE_MAX_DECODE_STEPS}]")
+        if type(steps) is not int or steps < 1:
+            raise ValueError("MLU Beam steps must be a positive integer")
         self.beam_width = beam_width
         self.batch_size = batch_size
         self._steps = steps
@@ -52,7 +52,9 @@ class MLUBeamState:
         self._active_counts = (1,) * batch_size
         rows = batch_size * beam_width
         self._prefixes = torch.zeros(
-            (rows, CONSTRAINT_TABLE_MAX_DECODE_STEPS), dtype=torch.int32, device=device
+            (rows, max(steps, CONSTRAINT_TABLE_MAX_DECODE_STEPS)),
+            dtype=torch.int32,
+            device=device,
         )
         self._parent_history = torch.zeros_like(self._prefixes)
         self._scores = torch.zeros(rows, dtype=torch.float32, device=device)
@@ -84,9 +86,7 @@ class MLUBeamState:
 
     @property
     def batch_prefixes(self) -> torch.Tensor:
-        return self._prefixes.view(
-            self.batch_size, self.beam_width, CONSTRAINT_TABLE_MAX_DECODE_STEPS
-        )[:, :, : self._step]
+        return self._prefixes.view(self.batch_size, self.beam_width, -1)[:, :, : self._step]
 
     @property
     def active_counts(self) -> tuple[int, ...]:
@@ -344,8 +344,8 @@ class MLUBeamState:
     def constraint_metadata(self, input_width: int, candidate_width: int) -> ConstraintMetadata:
         batch, width = self.batch_size, self.beam_width
         rows = batch * input_width
-        prefixes = self._prefixes.view(batch, width, CONSTRAINT_TABLE_MAX_DECODE_STEPS)[
-            :, :input_width
+        prefixes = self._prefixes.view(batch, width, -1)[
+            :, :input_width, :CONSTRAINT_TABLE_MAX_DECODE_STEPS
         ]
         trie_ids = None
         if self._trie_ids is not None:

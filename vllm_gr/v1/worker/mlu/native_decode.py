@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 
-"""Score wide Beam continuations with the native single-request BF16 kernels."""
+"""Score Beam continuations with native single-request model geometry."""
 
 from __future__ import annotations
 
@@ -218,26 +218,61 @@ class MLUNativeBeamDecode:
         prefixes: torch.Tensor,
         width: int,
     ) -> torch.Tensor:
-        prompt_length = prompt.numel()
-        depth = prefixes.shape[1]
-        length = prompt_length + depth
-        if (
-            not 1 <= prefixes.shape[0] <= width
-            or depth not in (0, 1, 2)
-            or length > self._max_length
-        ):
-            raise ValueError("Invalid MLU native Beam replay geometry")
-
         if (
             width == 128
             and self.long_shared_tail_enabled
-            and prompt_length == _LONG_TAIL_PROMPT_LENGTH
-            and depth
-            and prefixes.shape[0] > 1
+            and prompt.numel() == _LONG_TAIL_PROMPT_LENGTH
+            and prefixes.shape[1] in (1, 2)
+            and 1 < prefixes.shape[0] <= width
+            and prompt.numel() + prefixes.shape[1] <= self._max_length
         ):
             return self._score_long_shared_tail(runner, prompt, prefixes, width)
 
         output = torch.zeros((width, runner.vocab_size), dtype=runner.dtype, device=runner.device)
+        self._score_into(runner, prompt, prefixes, output)
+        return output
+
+    def score_serial_batch(
+        self,
+        runner: MLUGRModelRunner,
+        prompts: tuple[torch.Tensor, ...],
+        prefixes: torch.Tensor,
+        active_counts: tuple[int, ...],
+    ) -> torch.Tensor:
+        """Replay requests in caller order, with one scratch KV cache for the batch."""
+        batch, width, _ = prefixes.shape
+        if (
+            not batch
+            or len(prompts) != batch
+            or len(active_counts) != batch
+            or any(not 1 <= count <= width for count in active_counts)
+        ):
+            raise ValueError("Invalid MLU serial Beam replay geometry")
+        outputs = torch.zeros(
+            (batch, width, runner.vocab_size), dtype=runner.dtype, device=runner.device
+        )
+        for prompt, rows, count, target in zip(
+            prompts, prefixes, active_counts, outputs, strict=True
+        ):
+            self._score_into(runner, prompt, rows[:count], target)
+        return outputs.flatten(0, 1)
+
+    def _score_into(
+        self,
+        runner: MLUGRModelRunner,
+        prompt: torch.Tensor,
+        prefixes: torch.Tensor,
+        output: torch.Tensor,
+    ) -> None:
+        prompt_length = prompt.numel()
+        depth = prefixes.shape[1]
+        length = prompt_length + depth
+        if (
+            not 1 <= prefixes.shape[0] <= output.shape[0]
+            or not 1 <= prompt_length <= length <= self._max_length
+        ):
+            raise ValueError("Invalid MLU native Beam replay geometry")
+
         graph = runner._gr_decode_graph if depth and prefixes.shape[0] > 1 else None
         with self._cold_prefill(runner, length, cache_for_graph=graph is not None) as positions:
             token_ids = (
@@ -255,7 +290,6 @@ class MLUNativeBeamDecode:
                 else:
                     hidden = graph.run_native_scoring(runner.model, token_ids, positions)
                 output[index : index + 1].copy_(runner.model.compute_logits(hidden[-1:]))
-        return output
 
     def _score_long_shared_tail(
         self,
