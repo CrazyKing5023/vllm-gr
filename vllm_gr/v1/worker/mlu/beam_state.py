@@ -147,15 +147,38 @@ class MLUBeamState:
         execution: BeamBatchExecutionView | None = None,
     ) -> tuple[tuple[BeamOutputSequence, ...], ...] | BeamBatchFailure:
         """Read the last stage in one transfer without committing continuation state."""
+        payload, limit = self.pack_terminal(logits, backend, options, execution=execution)
+        return self.unpack_terminal(payload.cpu(), limit, options, item_index=item_index)
+
+    @torch.no_grad()
+    def pack_terminal(
+        self,
+        logits: torch.Tensor | CompactBeamScores,
+        backend: ConstraintBackend | None,
+        options: BeamOutputOptions,
+        *,
+        execution: BeamBatchExecutionView | None = None,
+    ) -> tuple[torch.Tensor, int]:
+        """Pack all terminal fields on the device without waiting for the host."""
         if self._step != self._steps - 1:
             raise RuntimeError("MLU Beam terminal output requires the final stage")
         tokens, scores, viable, status, output_width, candidate_width = self._selection_inputs(
             logits, backend, execution
         )
         limit = min(output_width, options.num_return_sequences)
-        payload = self._pack_terminal(
+        return self._pack_terminal(
             tokens, scores, viable, status, limit, candidate_width, options
-        )
+        ), limit
+
+    def unpack_terminal(
+        self,
+        payload: torch.Tensor,
+        limit: int,
+        options: BeamOutputOptions,
+        *,
+        item_index: int,
+    ) -> tuple[tuple[BeamOutputSequence, ...], ...] | BeamBatchFailure:
+        """Materialize the completed CPU transfer once the copy is ready."""
         counts = tuple(payload[:, 0].tolist())
         failure = self._batch_failure(counts, item_index)
         if failure is not None:
@@ -256,7 +279,14 @@ class MLUBeamState:
                     compact = backend.select_single_child_admitted(
                         logits, metadata, unscaled=self._unscaled_temperature
                     )
-                if compact is None:
+                if compact is not None:
+                    candidates, invalid_rows = compact
+                    candidate_width = 1
+                elif logits.device.type == "mlu" and isinstance(backend, MLUConstraintBackend):
+                    candidates, invalid_rows = backend.select_admitted_with_invalid_rows(
+                        logits, metadata, unscaled=self._unscaled_temperature
+                    )
+                else:
                     select = backend.select
                     if metadata.trie_ids is not None:
                         # EngineCore validates the request's selector before dispatch.
@@ -264,9 +294,6 @@ class MLUBeamState:
                     candidates = select(logits, metadata)
                     # Inspect the full window even for a beam with zero legal tokens.
                     invalid_rows = (logits.isnan() | logits.eq(float("inf"))).any(dim=1)
-                else:
-                    candidates, invalid_rows = compact
-                    candidate_width = 1
 
         active = self.active_mask.view(batch, width)[:, :input_width]
         candidate_shape = (batch, input_width, candidate_width)
@@ -330,7 +357,7 @@ class MLUBeamState:
             columns.append(ranked_scores.gather(1, order).view(torch.int32))
         # Status and requested fields share one D2H. Use a bit view to retain
         # all FP32 score bits while keeping token IDs exact.
-        return torch.cat(columns, dim=1).cpu()
+        return torch.cat(columns, dim=1)
 
     @staticmethod
     def _rank(

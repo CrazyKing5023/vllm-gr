@@ -80,7 +80,7 @@ def eligible_streaming_head(runner: MLUGRModelRunner) -> torch.Tensor | None:
 
 
 class MLUConstrainedProjection:
-    """Keep compact results across the native scorer's separate Decode waves."""
+    """Keep compact results from incremental rows or native Decode waves."""
 
     def __init__(
         self,
@@ -130,6 +130,20 @@ class MLUConstrainedProjection:
             self._invalid_rows[span].copy_(scores.invalid_rows[source])
             offset += count
         self.projected_rows += offset
+
+    def score_all(self, hidden: torch.Tensor) -> CompactBeamScores | None:
+        """Score the existing physical incremental batch without replaying it."""
+        if (
+            hidden.ndim != 2
+            or hidden.shape != (self._ids.shape[0], self._weight.shape[1])
+            or hidden.dtype != self._weight.dtype
+            or hidden.device != self._weight.device
+            or not hidden.is_contiguous()
+        ):
+            return None
+        scores = self._score(hidden, self._ids, self._mask)
+        self.projected_rows += hidden.shape[0]
+        return scores
 
     def output(self) -> CompactBeamScores:
         return CompactBeamScores(

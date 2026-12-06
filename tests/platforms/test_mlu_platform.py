@@ -1054,6 +1054,71 @@ class ModelRunnerTest(TestCase):
         expected[[0, 1, 8]] = torch.tensor([[4, 4], [5, 5], [6, 6]], dtype=torch.float16)
         torch.testing.assert_close(actual, expected)
 
+    def test_incremental_decode_streams_physical_head_rows_or_falls_back(self) -> None:
+        import torch
+
+        from vllm_gr.constraints.backend import ConstraintOutput
+        from vllm_gr.v1.worker.mlu import model_runner
+
+        for result_ready in (True, False):
+            with self.subTest(result_ready=result_ready):
+                runner = object.__new__(model_runner.MLUGRModelRunner)
+                runner.vllm_config = SimpleNamespace(
+                    cache_config=SimpleNamespace(enable_prefix_caching=False)
+                )
+                hidden = torch.arange(12, dtype=torch.bfloat16).reshape(4, 3)
+                runner.model = Mock(return_value=hidden)
+                native_logits = torch.ones((4, 5), dtype=torch.bfloat16)
+                runner.model.compute_logits.return_value = native_logits
+                runner._gr_parent_kv = Mock()
+                session = Mock()
+                positions = torch.full((4,), 2)
+                session.positions.return_value = positions
+                session.decode.return_value = nullcontext()
+                owner = SimpleNamespace(
+                    last_stage=SimpleNamespace(),
+                    parent_kv=session,
+                    state=SimpleNamespace(
+                        input_ids=torch.arange(4),
+                        parent_ids=torch.arange(4),
+                        active_mask=torch.ones(4, dtype=torch.bool),
+                        active_counts=(4,),
+                    ),
+                )
+                candidates = ConstraintOutput(
+                    torch.zeros((4, 2), dtype=torch.int32),
+                    torch.zeros((4, 2)),
+                    torch.ones((4, 2), dtype=torch.bool),
+                )
+                compact = model_runner.CompactBeamScores(
+                    candidates, torch.zeros(4, dtype=torch.bool)
+                )
+                scorer = Mock(projected_rows=4, max_tile_columns=5)
+                scorer.score_all.return_value = compact if result_ready else None
+                runner._streaming_projection = Mock(return_value=scorer)
+
+                with (
+                    patch.object(model_runner, "set_forward_context", return_value=nullcontext()),
+                    patch.object(
+                        model_runner, "set_sp_forward_context", return_value=nullcontext()
+                    ),
+                ):
+                    result = runner._decode_parent_kv(owner, 2)
+                self.assertIs(result, compact if result_ready else native_logits)
+                self.assertIsNone(owner.parent_kv)
+                self.assertEqual(runner._gr_parent_kv_forwards, 1)
+                self.assertEqual(runner._gr_parent_kv_rows, 4)
+                runner.model.assert_called_once_with(
+                    input_ids=owner.state.input_ids, positions=positions
+                )
+                scorer.score_all.assert_called_once_with(hidden)
+                if result_ready:
+                    runner.model.compute_logits.assert_not_called()
+                    self.assertEqual(runner._gr_streaming_head_projected_rows, 4)
+                else:
+                    runner.model.compute_logits.assert_called_once_with(hidden)
+                    self.assertEqual(runner._gr_streaming_head_fallbacks, 1)
+
     def test_wide_decode_restores_native_kv_on_model_failure(self) -> None:
         from contextlib import nullcontext
 
@@ -1206,6 +1271,8 @@ class ModelRunnerTest(TestCase):
         )
         with patch.object(torch.mlu, "get_device_name", return_value="MLU580-X6"):
             self.assertEqual(parent_kv_batch_sizes(gr, config, 16, sentinel.device), (1,))
+            with patch.object(deployment, "mlu_streaming_head", True):
+                self.assertEqual(parent_kv_batch_sizes(gr, config, 16, sentinel.device), (1,))
             with patch.object(deployment, "beam_batch_sizes", (1, 2, 4, 8)):
                 self.assertEqual(parent_kv_batch_sizes(gr, config, 16, sentinel.device), ())
                 with patch.object(deployment, "mlu_paged_decode", True):

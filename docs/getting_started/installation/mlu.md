@@ -197,9 +197,11 @@ W128 Catalog Beam Decode on unquantized Qwen3 at TP=1. Eligible Decode waves
 compact the legal candidates before merging the wave results. Small waves
 use one vocabulary projection. Larger waves split the vocabulary to bound
 temporary storage and accumulate full-vocabulary normalization in FP32.
-The runner retains the native
-projection for unsupported execution shapes, processors, or temperatures.
-Prefill keeps the native head. The option defaults to `false`.
+Eligible incremental parent KV Decode scores the existing physical hidden
+rows in vocabulary tiles and keeps compact candidates for Beam selection.
+This path requires temperatures of 0 or 1. Unsupported input shapes,
+processors, or temperatures use the native projection. Prefill uses the
+native head. The option defaults to `false`.
 
 ## gRPC serving
 
@@ -287,9 +289,12 @@ the profile below. The runtime must provide paged single-query Attention.
   `max-model-len`.
 - Batches of one, four, or eight requests. Configure the supported request
   counts with `gr.beam_batch_sizes`.
-- Chunked Prefill, the tiled LM head, and LoRA are disabled. GR Graph is
+- Chunked Prefill and LoRA are disabled. GR Graph is
   optional and subject to the limits below. Prefix Cache requires grouped prompt
   Attention and its native flash attention operator at W4, W32, or W128.
+- The optional tiled LM head is supported on eligible W32/W128 deployments.
+  The worker preserves the incremental Decode route when it uses the native
+  projection for an unsupported head, input shape, or temperature.
 
 The scorer selected by the existing Beam configuration handles requests
 outside this profile and requests that exceed the incremental workspace

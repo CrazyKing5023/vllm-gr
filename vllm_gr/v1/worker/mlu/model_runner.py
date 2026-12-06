@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from dataclasses import dataclass
+from threading import Lock
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -14,7 +15,7 @@ import torch
 from vllm.config import CUDAGraphMode
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
-from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 from vllm_mlu.model_executor.models.sp_utils import set_sp_forward_context
 from vllm_mlu.v1.worker.gpu.model_runner import MLUModelRunner
 
@@ -34,6 +35,7 @@ from vllm_gr.v1.beam.batch_contracts import (
     BeamBatchOutput,
     BeamBatchResult,
     BeamRequestOutput,
+    BeamOutputSequence,
 )
 from vllm_gr.v1.beam.dispatch import (
     GR_RETIRE_OUTPUT_ATTR,
@@ -103,6 +105,96 @@ class _BeamOwner:
     terminal: bool = False
     parent_kv: MLUParentKVSession | MLUGroupedParentKVSession | None = None
     parent_prompt_pages: tuple[tuple[int, ...], ...] | None = None
+
+
+def _stage_output(
+    stage: GRStageMetadata,
+    produced: int,
+    finished: bool,
+    terminal_result: BeamBatchResult | None,
+) -> ModelRunnerOutput:
+    request_ids = stage.request_ids
+    output = ModelRunnerOutput(
+        list(request_ids),
+        {request_id: index for index, request_id in enumerate(request_ids)},
+        [[0] if produced else [] for _ in request_ids],
+    )
+    receipt = GRWorkerResult(
+        stage.session_id,
+        stage.dispatch_id,
+        stage.stage_index,
+        produced,
+        stage.output_device_state,
+        finished,
+        terminal_result,
+        owner_generation=stage.owner_generation,
+    )
+    setattr(output, GR_WORKER_RESULT_ATTR, {stage.session_id: receipt})
+    return output
+
+
+def _terminal_result(
+    protocol_version: int,
+    stage: GRStageMetadata,
+    result: tuple[tuple[BeamOutputSequence, ...], ...] | BeamBatchFailure,
+) -> BeamBatchResult:
+    if isinstance(result, BeamBatchFailure):
+        return BeamBatchResult(protocol_version, stage.session_id, None, result)
+    output = BeamBatchOutput(
+        tuple(
+            BeamRequestOutput(index, request_id, sequences)
+            for index, (request_id, sequences) in enumerate(
+                zip(stage.request_ids, result, strict=True)
+            )
+        )
+    )
+    return BeamBatchResult(protocol_version, stage.session_id, output, None)
+
+
+class _AsyncMLUTerminalOutput(AsyncModelRunnerOutput):
+    """Keep the packed device buffer live until the executor consumes its receipt."""
+
+    def __init__(
+        self,
+        state: MLUBeamState,
+        stage: GRStageMetadata,
+        protocol_version: int,
+        payload: torch.Tensor,
+        limit: int,
+        copy_stream: torch.mlu.Stream,
+    ) -> None:
+        self._state = state
+        self._stage = stage
+        self._protocol_version = protocol_version
+        self._device_payload: torch.Tensor | None = payload
+        self._limit = limit
+        self._output: ModelRunnerOutput | None = None
+        self._lock = Lock()
+        self._host_payload = torch.empty_like(payload, device="cpu", pin_memory=True)
+        self._copy_done = torch.mlu.Event(blocking=True)
+        producing_stream = torch.mlu.current_stream(payload.device)
+        with torch.mlu.stream(copy_stream):
+            copy_stream.wait_stream(producing_stream)
+            self._host_payload.copy_(payload, non_blocking=True)
+            self._copy_done.record(copy_stream)
+
+    def get_kv_connector_output(self) -> None:
+        # GR rejects KV transfer at admission, so a terminal Beam has no connector output.
+        return None
+
+    def get_output(self) -> ModelRunnerOutput:
+        with self._lock:
+            if self._output is None:
+                self._copy_done.synchronize()
+                self._device_payload = None
+                stage = self._stage
+                result = self._state.unpack_terminal(
+                    self._host_payload, self._limit, stage.output_options, item_index=0
+                )
+                terminal = _terminal_result(self._protocol_version, stage, result)
+                produced = int(not isinstance(result, BeamBatchFailure))
+                self._output = _stage_output(stage, produced, True, terminal)
+            return self._output
 
 
 class MLUGRModelRunner(MLUModelRunner):
@@ -497,15 +589,18 @@ class MLUGRModelRunner(MLUModelRunner):
         else:
             return self._decode_pooled_logits(owner)
         if scorer is not None:
-            if isinstance(logits, CompactBeamScores):
-                self._gr_streaming_head_stages += 1
-                self._gr_streaming_head_projected_rows += scorer.projected_rows
-                self._gr_streaming_head_max_tile_columns = max(
-                    self._gr_streaming_head_max_tile_columns, scorer.max_tile_columns
-                )
-            else:
-                self._gr_streaming_head_fallbacks += 1
+            self._record_streaming_head(scorer, isinstance(logits, CompactBeamScores))
         return logits
+
+    def _record_streaming_head(self, scorer: MLUConstrainedProjection, used: bool) -> None:
+        if used:
+            self._gr_streaming_head_stages += 1
+            self._gr_streaming_head_projected_rows += scorer.projected_rows
+            self._gr_streaming_head_max_tile_columns = max(
+                self._gr_streaming_head_max_tile_columns, scorer.max_tile_columns
+            )
+        else:
+            self._gr_streaming_head_fallbacks += 1
 
     def _parent_kv_admits(self, owner: _BeamOwner) -> bool:
         pool = self._gr_parent_kv
@@ -525,7 +620,9 @@ class MLUGRModelRunner(MLUModelRunner):
             and params.candidate_width in (None, width)
         )
 
-    def _decode_parent_kv(self, owner: _BeamOwner, depth: int) -> torch.Tensor | None:
+    def _decode_parent_kv(
+        self, owner: _BeamOwner, depth: int
+    ) -> torch.Tensor | CompactBeamScores | None:
         stage, state = owner.last_stage, owner.state
         pool = self._gr_parent_kv
         assert pool is not None
@@ -570,7 +667,12 @@ class MLUGRModelRunner(MLUModelRunner):
             else:
                 frame = session.decode_context(depth, state.parent_ids, state.active_mask)
                 hidden = graph.run_parent_kv(self.model, state.input_ids, positions, frame, depth)
-        logits = self.model.compute_logits(hidden).contiguous()
+        scorer = self._streaming_projection(owner)
+        logits = scorer.score_all(hidden) if scorer is not None else None
+        if scorer is not None:
+            self._record_streaming_head(scorer, logits is not None)
+        if logits is None:
+            logits = self.model.compute_logits(hidden).contiguous()
         self._gr_parent_kv_forwards += 1
         self._gr_parent_kv_rows += rows
         if depth == 1:
@@ -633,12 +735,11 @@ class MLUGRModelRunner(MLUModelRunner):
             return self.model(input_ids=input_ids, positions=positions)
 
     @torch.inference_mode()
-    def sample_gr_stage(self, grammar_output=None) -> ModelRunnerOutput:
+    def sample_gr_stage(self, grammar_output=None) -> ModelRunnerOutput | AsyncModelRunnerOutput:
         owner = self._gr_owner
         if owner is None or grammar_output is not None:
             raise RuntimeError("MLU Beam sampling requires a pending stage and no native grammar")
         stage = owner.last_stage
-        request_ids = stage.request_ids
         terminal_result = None
         produced = 0
         if not owner.terminal:
@@ -650,6 +751,17 @@ class MLUGRModelRunner(MLUModelRunner):
                 backend = current_backend(getattr(self, "constraint_backend", None))
                 execution = BeamBatchExecutionView.from_stage_metadata(stage)
                 if stage.is_last_stage:
+                    copy_stream = getattr(self, "output_copy_stream", None)
+                    if copy_stream is not None and self.device.type == "mlu":
+                        payload, limit = owner.state.pack_terminal(
+                            logits, backend, stage.output_options, execution=execution
+                        )
+                        output = _AsyncMLUTerminalOutput(
+                            owner.state, stage, owner.protocol_version, payload, limit, copy_stream
+                        )
+                        owner.terminal = True
+                        owner.parent_kv = None
+                        return output
                     result = owner.state.finish(
                         logits, backend, stage.output_options, item_index=0, execution=execution
                     )
@@ -669,17 +781,7 @@ class MLUGRModelRunner(MLUModelRunner):
             else:
                 produced = 1
                 if result is not None:
-                    output = BeamBatchOutput(
-                        tuple(
-                            BeamRequestOutput(index, request_id, sequences)
-                            for index, (request_id, sequences) in enumerate(
-                                zip(request_ids, result, strict=True)
-                            )
-                        )
-                    )
-                    terminal_result = BeamBatchResult(
-                        owner.protocol_version, stage.session_id, output, None
-                    )
+                    terminal_result = _terminal_result(owner.protocol_version, stage, result)
                 elif stage.kind is GRStageKind.DECODE:
                     pool = self._gr_attention_execution
                     # Incremental sessions reorder their own pages before the next forward.
@@ -689,23 +791,7 @@ class MLUGRModelRunner(MLUModelRunner):
                         and not isinstance(pool, MLUNativeBeamDecode)
                     ):
                         pool.reorder(owner.state.parent_ids, owner.state.active_mask)
-        out = ModelRunnerOutput(
-            list(request_ids),
-            {request_id: index for index, request_id in enumerate(request_ids)},
-            [[0] if produced else [] for _ in request_ids],
-        )
-        receipt = GRWorkerResult(
-            stage.session_id,
-            stage.dispatch_id,
-            stage.stage_index,
-            produced,
-            stage.output_device_state,
-            owner.terminal,
-            terminal_result,
-            owner_generation=stage.owner_generation,
-        )
-        setattr(out, GR_WORKER_RESULT_ATTR, {stage.session_id: receipt})
-        return out
+        return _stage_output(stage, produced, owner.terminal, terminal_result)
 
     def retire_gr_stage(self, scheduled) -> ModelRunnerOutput:
         retirement = getattr(scheduled, GR_RETIRE_OUTPUT_ATTR)

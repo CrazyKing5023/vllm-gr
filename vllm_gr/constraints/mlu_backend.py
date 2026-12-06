@@ -21,6 +21,13 @@ from vllm_gr.constraints.scoring import score_selected_tokens, score_unscaled_se
 from vllm_gr.constraints.table import ConstraintTable, validate_constraint_table
 
 
+def _has_catalog_scorer(logits: torch.Tensor) -> bool:
+    # Keep small windows and the optional Triton dependency on the Torch path.
+    return (
+        logits.device.type == "mlu" and logits.shape[1] >= 4096 and find_spec("triton") is not None
+    )
+
+
 class MLUConstraintBackend:
     """Own one canonical table and select candidates on the MLU device."""
 
@@ -123,7 +130,7 @@ class MLUConstraintBackend:
         return values.index_select(0, indices.flatten()).reshape_as(indices), mask
 
     def select(self, logits: torch.Tensor, metadata: ConstraintMetadata) -> ConstraintOutput:
-        return self._select(logits, metadata, check_trie_id_range=True)
+        return self._select(logits, metadata, check_trie_id_range=True)[0]
 
     def projection_candidates(
         self, metadata: ConstraintMetadata
@@ -138,7 +145,18 @@ class MLUConstraintBackend:
         self, logits: torch.Tensor, metadata: ConstraintMetadata
     ) -> ConstraintOutput:
         """Select for a Beam whose Trie selector was checked by EngineCore."""
-        return self._select(logits, metadata, check_trie_id_range=False)
+        return self._select(logits, metadata, check_trie_id_range=False)[0]
+
+    def select_admitted_with_invalid_rows(
+        self, logits: torch.Tensor, metadata: ConstraintMetadata, *, unscaled: bool = False
+    ) -> tuple[ConstraintOutput, torch.Tensor]:
+        """Score admitted candidates and detect NaN/+Inf even in empty buckets."""
+        candidates, invalid_rows = self._select(
+            logits, metadata, check_trie_id_range=False, unscaled=unscaled
+        )
+        if invalid_rows is None:
+            invalid_rows = (logits.isnan() | logits.isposinf()).any(dim=1)
+        return candidates, invalid_rows
 
     @torch.no_grad()
     def select_single_child_admitted(
@@ -160,17 +178,20 @@ class MLUConstraintBackend:
 
         token_ids, valid_mask = self._candidates(tensors, metadata, compact_single_child=True)
         token_ids = token_ids.masked_fill(~valid_mask, 0)
-        if unscaled:
-            scored = None
-            # Launch the tiled reduction only when the vocabulary is large
-            # enough to give it useful work.
-            if logits.shape[1] >= 4096 and find_spec("triton") is not None:
-                from vllm_gr.ops.mlu import beam_catalog_score
+        scored = None
+        if _has_catalog_scorer(logits):
+            from vllm_gr.ops.mlu import beam_catalog_score
 
+            if unscaled:
                 scored = beam_catalog_score.score_single_child_mlu(logits, token_ids, valid_mask)
-            if scored is None:
-                scored = score_unscaled_selected_tokens(logits, token_ids, valid_mask)
+            else:
+                scored = beam_catalog_score.score_selected_tokens_mlu(
+                    logits, token_ids, valid_mask, metadata.temperatures
+                )
+        if scored is not None:
             logprobs, invalid_rows = scored
+        elif unscaled:
+            logprobs, invalid_rows = score_unscaled_selected_tokens(logits, token_ids, valid_mask)
         else:
             logprobs = score_selected_tokens(logits, token_ids, valid_mask, metadata.temperatures)
             invalid_rows = (logits.isnan() | logits.isposinf()).any(dim=1)
@@ -186,7 +207,8 @@ class MLUConstraintBackend:
         metadata: ConstraintMetadata,
         *,
         check_trie_id_range: bool,
-    ) -> ConstraintOutput:
+        unscaled: bool = False,
+    ) -> tuple[ConstraintOutput, torch.Tensor | None]:
         tensors = self._tensors
         if tensors is None:
             raise RuntimeError("MLU constraint backend is closed")
@@ -204,13 +226,23 @@ class MLUConstraintBackend:
         order = scores.argsort(dim=1, descending=True, stable=True)[:, : metadata.top_k]
         valid_mask = candidate_mask.gather(1, order).contiguous()
         token_ids = candidate_ids.gather(1, order).masked_fill(~valid_mask, 0).contiguous()
-        logprobs = score_selected_tokens(logits, token_ids, valid_mask, metadata.temperatures)
-        return build_constraint_output(
-            token_ids,
-            logprobs.contiguous(),
-            valid_mask,
-            logits=logits,
-            top_k=metadata.top_k,
+        scored = None
+        if metadata.current_step > 0 and _has_catalog_scorer(logits):
+            from vllm_gr.ops.mlu import beam_catalog_score
+
+            scored = beam_catalog_score.score_selected_tokens_mlu(
+                logits, token_ids, valid_mask, None if unscaled else metadata.temperatures
+            )
+        if scored is None:
+            logprobs = score_selected_tokens(logits, token_ids, valid_mask, metadata.temperatures)
+            invalid_rows = None
+        else:
+            logprobs, invalid_rows = scored
+        return (
+            build_constraint_output(
+                token_ids, logprobs.contiguous(), valid_mask, logits=logits, top_k=metadata.top_k
+            ),
+            invalid_rows,
         )
 
     def close(self) -> None:

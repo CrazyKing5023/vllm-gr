@@ -161,6 +161,9 @@ class MLUGRWorker(MLUWorker):
     def gr_parent_kv_status(self) -> dict[str, bool | int]:
         return self.model_runner.gr_parent_kv_status()
 
+    def gr_streaming_head_status(self) -> dict[str, int]:
+        return self.model_runner.gr_streaming_head_status()
+
     def reload_trie(self, path: str, version: str) -> dict:
         runner = self.model_runner
         if runner._gr_owner is not None or runner._gr_pending_stage_sample:
