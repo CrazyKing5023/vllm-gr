@@ -312,6 +312,31 @@ page boundary. Automatic native KV sizing reserves this memory. With explicit
 `kv-cache-memory-bytes`, allow this workspace in addition to the native KV
 allocation and the existing Beam workspaces.
 
+## Narrow Eager Catalog Beam
+
+With Prefix Cache disabled, the incremental W4 profile reuses the final
+native Prefill output. At B4 or B8, W4 uses grouped Attention when every
+Prompt has at least 64 tokens.
+
+Set `gr.mlu_grouped_w32_decode: true` to reuse native Prefill output at W32
+and use grouped Attention at B4 or B8. The setting requires the incremental
+Eager profile with Prefix Cache disabled. Grouped Attention requires the
+vendor TMO Flash Attention operator. This profile can change Beam ordering
+and cumulative log probabilities compared with the default W32 profile.
+Validate ranking on the target workload before enabling it.
+
+## Split long Prompt Attention
+
+Set `gr.mlu_split_long_prefix: true` to use two page-aligned segments in one
+TMO Attention call for eligible incremental BF16 Eager Decode. All Prompt
+lengths must be between 2048 and 8192 tokens, with at most 256 Beam rows in the
+batch. The profile requires 16-token pages, 128-dimensional heads, MLU Triton,
+and Prefix Cache and GR graphs disabled. The extra workspace holds two Query
+and partial Attention states. Both segments read the same native KV allocation
+and their results are combined using FP32 log-sum-exp. Other shapes use the
+normal Attention route. Measure latency and ranking on the target workload
+before enabling the option.
+
 ## GR Graph execution
 
 The MLU graph profiles use the native eager ModelRunner V2 with a GR-owned

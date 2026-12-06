@@ -85,7 +85,10 @@ def test_default_document_declares_every_public_option() -> None:
     assert gr_config_to_mapping(config)["gr"] == settings
 
 
-@pytest.mark.parametrize("option", ["mlu_paged_decode", "mlu_streaming_head"])  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "option",
+    ["mlu_paged_decode", "mlu_streaming_head", "mlu_split_long_prefix", "mlu_grouped_w32_decode"],
+)
 def test_mlu_options_use_public_settings_and_worker_snapshot(tmp_path: Path, option: str) -> None:
     assert not getattr(load_gr_config().deployment, option)
     path = tmp_path / "mlu.yaml"
@@ -232,6 +235,8 @@ def test_resolved_widths_survive_worker_transport(config: GRConfig) -> None:
         ({"prefix_calibration_path": "relative.yaml"}, "absolute"),
         ({"mlu_paged_decode": 1}, "mlu_paged_decode requires a boolean"),
         ({"mlu_streaming_head": 1}, "mlu_streaming_head requires a boolean"),
+        ({"mlu_split_long_prefix": 1}, "mlu_split_long_prefix requires a boolean"),
+        ({"mlu_grouped_w32_decode": 1}, "mlu_grouped_w32_decode requires a boolean"),
     ],
 )
 def test_python_deployment_rejects_invalid_settings(
@@ -489,7 +494,10 @@ def test_startup_logs_the_complete_public_snapshot(monkeypatch: pytest.MonkeyPat
 
 
 @pytest.mark.parametrize("backend", ["cuda", "npu"])  # type: ignore[misc]
-@pytest.mark.parametrize("option", ["mlu_paged_decode", "mlu_streaming_head"])  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "option",
+    ["mlu_paged_decode", "mlu_streaming_head", "mlu_split_long_prefix", "mlu_grouped_w32_decode"],
+)
 def test_mlu_options_rejected_before_non_mlu_native_setup(
     backend: str, option: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:

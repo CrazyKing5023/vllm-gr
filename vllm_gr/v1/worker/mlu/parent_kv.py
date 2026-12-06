@@ -19,6 +19,7 @@ from vllm_gr.config.models import (
 )
 from vllm_gr.v1.attention.backends.beam_attn_mlu import (
     MLUGroupedParentKVDecodeContext,
+    MLUSplitPromptPrefix,
     MLUParentKVDecodeContext,
     _activate_decode,
     _native_prefix_caches,
@@ -43,6 +44,9 @@ _ONEREC_VOCAB_SIZE = 176384
 _PAGE_SIZE = 16
 _REFERENCE_PROMPT_LENGTH = 1024
 _DECODE_STEPS = CONSTRAINT_TABLE_MAX_DECODE_STEPS - 1
+_MIN_SPLIT_PROMPT_LENGTH = 2048
+_MAX_SPLIT_PROMPT_LENGTH = 8192
+_MAX_SPLIT_BEAM_ROWS = 256
 
 
 def _join_block_ids(chunks: list[torch.Tensor]) -> torch.Tensor | None:
@@ -51,10 +55,8 @@ def _join_block_ids(chunks: list[torch.Tensor]) -> torch.Tensor | None:
     return (chunks[0] if len(chunks) == 1 else torch.cat(chunks)).long()
 
 
-def _supports_grouped_prompt_attention(width: int, *, prefix_caching: bool) -> bool:
-    return (width == 128 or prefix_caching and width in _SUPPORTED_WIDTHS) and callable(
-        getattr(_mlu_ops, "flash_attention", None)
-    )
+def _supports_grouped_prompt_attention(width: int) -> bool:
+    return width in _SUPPORTED_WIDTHS and callable(getattr(_mlu_ops, "flash_attention", None))
 
 
 def parent_kv_batch_sizes(
@@ -74,7 +76,7 @@ def parent_kv_batch_sizes(
         or (not deployment.mlu_paged_decode and deployment.beam_batch_sizes != (1,))
         or (
             config.cache_config.enable_prefix_caching
-            and not _supports_grouped_prompt_attention(width, prefix_caching=True)
+            and not _supports_grouped_prompt_attention(width)
         )
         or config.scheduler_config.enable_chunked_prefill
         or not config.model_config.enforce_eager
@@ -188,6 +190,7 @@ class MLUGroupedParentKVSession:
     prompt_positions: torch.Tensor
     width: int
     max_prompt_length: int
+    split_prefix: MLUSplitPromptPrefix | None = None
 
     def bind_prefix_blocks(self, prompt_blocks: tuple[torch.Tensor, ...]) -> None:
         """Refresh the read-only native page IDs from the current dispatch."""
@@ -228,6 +231,7 @@ class MLUGroupedParentKVSession:
             max_prompt_length=self.max_prompt_length,
             depth=depth,
             parent_ids=parent_ids if fused and depth == _DECODE_STEPS else None,
+            split_prefix=self.split_prefix,
         )
 
 
@@ -274,15 +278,21 @@ class MLUParentKVPool:
         max_model_len: int,
         group_prompt_attention: bool = False,
         prefix_caching: bool = False,
+        split_long_prefix: bool = False,
+        group_w32_prompt_attention: bool = False,
     ) -> None:
         self._native_kv = _native_prefix_caches(layers, width)
-        self.uses_grouped_prompt_attention = (
-            group_prompt_attention
-            and _supports_grouped_prompt_attention(width, prefix_caching=prefix_caching)
+        self._group_prompt_attention = (
+            group_prompt_attention and _supports_grouped_prompt_attention(width)
+        )
+        self.uses_grouped_prompt_attention = self._group_prompt_attention and (
+            prefix_caching or width == 128
         )
         self._layer_indices = {name: index for index, name in enumerate(self._native_kv)}
         sample = next(iter(self._native_kv.values()))[0]
         _, heads, block_size, head_size = sample.shape
+        self._split_long_prefix = split_long_prefix and _supports_mlu_short_suffix(head_size)
+        self._group_w32_prompt_attention = group_w32_prompt_attention
         if block_size != _PAGE_SIZE:
             raise ValueError("MLU parent KV requires native 16-token pages")
         self._width = width
@@ -366,8 +376,36 @@ class MLUParentKVPool:
     def supports_batch(self, batch: int) -> bool:
         return batch in self._batch_sizes
 
-    def _begin_grouped(
+    def _split_prompt_prefix(
         self, prompt_blocks: tuple[torch.Tensor, ...], lengths: tuple[int, ...]
+    ) -> MLUSplitPromptPrefix:
+        # Keep both segments nonempty and start the second segment on a native
+        # page boundary. The unused tail of the final page is masked by length.
+        midpoint = tuple(length // (2 * _PAGE_SIZE) for length in lengths)
+        first_lengths = tuple(pages * _PAGE_SIZE for pages in midpoint)
+        second_lengths = tuple(
+            length - first for length, first in zip(lengths, first_lengths, strict=True)
+        )
+        split_lengths = first_lengths + second_lengths
+        pieces = tuple(row[:mid] for row, mid in zip(prompt_blocks, midpoint, strict=True))
+        pieces += tuple(row[mid:] for row, mid in zip(prompt_blocks, midpoint, strict=True))
+        opts = {"device": self._pages.device, "dtype": torch.int32}
+        tables = torch.zeros((len(pieces), max(piece.numel() for piece in pieces)), **opts)
+        for table, piece in zip(tables, pieces, strict=True):
+            table[: piece.numel()].copy_(piece)
+        return MLUSplitPromptPrefix(
+            block_tables=tables,
+            query_offsets=torch.arange(0, len(pieces) * self._width + 1, self._width, **opts),
+            kv_offsets=torch.tensor((0, *accumulate(split_lengths)), **opts),
+            max_length=max(split_lengths),
+        )
+
+    def _begin_grouped(
+        self,
+        prompt_blocks: tuple[torch.Tensor, ...],
+        lengths: tuple[int, ...],
+        *,
+        split: bool = False,
     ) -> MLUGroupedParentKVSession:
         rows = len(lengths) * self._width
         opts = {"device": self._pages.device, "dtype": torch.int32}
@@ -398,6 +436,7 @@ class MLUParentKVPool:
             prompt_positions=torch.tensor(lengths, **opts).repeat_interleave(self._width),
             width=self._width,
             max_prompt_length=max_prompt,
+            split_prefix=self._split_prompt_prefix(prompt_blocks, lengths) if split else None,
         )
 
     def begin(
@@ -409,8 +448,24 @@ class MLUParentKVPool:
             or any(not 0 < length <= self._max_prompt for length in lengths)
         ):
             raise ValueError("MLU parent KV Decode received invalid prompt geometry")
-        if self.uses_grouped_prompt_attention:
-            return self._begin_grouped(prompt_blocks, lengths)
+        split = (
+            self._split_long_prefix
+            and len(lengths) * self._width <= _MAX_SPLIT_BEAM_ROWS
+            and _MIN_SPLIT_PROMPT_LENGTH <= min(lengths)
+            and max(lengths) <= _MAX_SPLIT_PROMPT_LENGTH
+        )
+        # Narrow B1 stays on single-query Attention unless it requests
+        # an eligible split. W32 grouping opts into different BF16 geometry.
+        grouped_narrow = len(lengths) >= 4 and (
+            (self._width == 4 and min(lengths) >= 4 * _PAGE_SIZE)
+            or (self._width == 32 and self._group_w32_prompt_attention)
+        )
+        if (
+            self.uses_grouped_prompt_attention
+            or self._group_prompt_attention
+            and (split or grouped_narrow)
+        ):
+            return self._begin_grouped(prompt_blocks, lengths, split=split)
         geometry = self._reference_geometries.get(lengths)
         if geometry is None:
             geometry = self._make_geometry(lengths)

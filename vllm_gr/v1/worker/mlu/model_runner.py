@@ -253,6 +253,12 @@ class MLUGRModelRunner(MLUModelRunner):
                         max_model_len=self.model_config.max_model_len,
                         group_prompt_attention=True,
                         prefix_caching=self.vllm_config.cache_config.enable_prefix_caching,
+                        group_w32_prompt_attention=gr.deployment.mlu_grouped_w32_decode,
+                        split_long_prefix=(
+                            gr.deployment.mlu_split_long_prefix
+                            and not gr.beam_graph_enabled
+                            and not self.vllm_config.cache_config.enable_prefix_caching
+                        ),
                     )
                 except ValueError as error:
                     logger.info("MLU parent KV requires compatible native KV pages: %s", error)
@@ -390,13 +396,24 @@ class MLUGRModelRunner(MLUModelRunner):
             indices = indices.index_select(0, order)
         self.postprocess_num_computed_tokens(batch)
         parent_pool = self._gr_parent_kv
-        if (
-            owner.state.beam_width == 128
-            or (parent_pool is not None and parent_pool.uses_grouped_prompt_attention)
-        ) and self._parent_kv_admits(owner):
-            # The native runner selects the final query even after a cache hit.
-            # The incremental Decode reads that request's complete native KV.
-            return self.model.compute_logits(native.hidden_states[indices]).contiguous()
+        if parent_pool is not None and self._parent_kv_admits(owner):
+            width = owner.state.beam_width
+            prefix_caching = self.vllm_config.cache_config.enable_prefix_caching
+            if (
+                width == 128
+                or (prefix_caching and parent_pool.uses_grouped_prompt_attention)
+                or (
+                    not prefix_caching
+                    and (
+                        width == 4
+                        or (
+                            width == 32 and self._gr_loaded_config.deployment.mlu_grouped_w32_decode
+                        )
+                    )
+                )
+            ):
+                # The native runner selects the final query even after a cache hit.
+                return self.model.compute_logits(native.hidden_states[indices]).contiguous()
         if isinstance(pool, MLUNativeBeamDecode) and (
             len(request_ids) > 1 or isinstance(pool, MLUBatchedNativeBeamDecode)
         ):

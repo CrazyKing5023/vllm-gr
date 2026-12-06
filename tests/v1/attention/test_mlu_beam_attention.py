@@ -197,18 +197,30 @@ class TestMLUBeamAttention(unittest.TestCase):
             MLUBeamAttentionImpl,
             _supports_mlu_short_suffix,
         )
-        from vllm_gr.v1.worker.mlu.parent_kv import MLUGroupedParentKVSession, MLUParentKVPool
+        from vllm_gr.v1.worker.mlu.parent_kv import (
+            MLUGroupedParentKVSession,
+            MLUParentKVPool,
+            MLUParentKVSession,
+        )
 
         device = torch.device("mlu")
         lengths = (1, 15, 16, 31)
         blocks = ((4,), (1,), (3,), (0, 2))
+        if width == 4:
+            lengths = (65, 79, 80, 95)
+            blocks = (
+                (4, 5, 6, 7, 8),
+                (1, 2, 3, 9, 10),
+                (11, 12, 13, 14, 15),
+                (0, 16, 17, 18, 19, 20),
+            )
         positions = [torch.tensor(row, dtype=torch.int32, device=device) for row in blocks]
         gen = torch.Generator().manual_seed(43)
 
         def random_bf16(*shape):
             return torch.randn(shape, generator=gen).to(torch.bfloat16)
 
-        native = random_bf16(5, _KV_HEADS, _BLOCK_SIZE, 2 * _HEAD_SIZE)
+        native = random_bf16(sum(map(len, blocks)), _KV_HEADS, _BLOCK_SIZE, 2 * _HEAD_SIZE)
         cache = native.to(device)
         with patch.object(mlu_config, "_MLU_CONFIG", mlu_config.MluConfig()):
             impl = MLUBeamAttentionImpl(
@@ -224,12 +236,26 @@ class TestMLUBeamAttention(unittest.TestCase):
         native_kv = tuple(view.cpu() for view in impl.get_beam_prefix_cache(layer))
         pool = MLUParentKVPool(
             {layer.layer_name: layer},
-            (4,),
+            (1, 4),
             width=width,
-            max_model_len=33,
+            max_model_len=max(lengths) + 2,
             group_prompt_attention=True,
-            prefix_caching=True,
+            group_w32_prompt_attention=width == 32,
         )
+        if width == 32:
+            default = MLUParentKVPool(
+                {layer.layer_name: layer},
+                (4,),
+                width=width,
+                max_model_len=max(lengths) + 2,
+                group_prompt_attention=True,
+            )
+            self.assertIsInstance(default.begin(tuple(positions), lengths), MLUParentKVSession)
+        if width < 128:
+            self.assertIsInstance(pool.begin((positions[0],), (lengths[0],)), MLUParentKVSession)
+        if width == 4:
+            short_pages = tuple(row[:1] for row in positions)
+            self.assertIsInstance(pool.begin(short_pages, (1, 15, 16, 9)), MLUParentKVSession)
         session = pool.begin(tuple(positions), lengths)
         self.assertIsInstance(session, MLUGroupedParentKVSession)
         rows = len(lengths) * width
@@ -282,6 +308,89 @@ class TestMLUBeamAttention(unittest.TestCase):
         if first_slots is not None:
             torch.testing.assert_close(session.suffix_kv[:, :, :, 0], first_slots, atol=0, rtol=0)
         torch.testing.assert_close(cache.cpu(), native, atol=0, rtol=0)
+
+    @torch.inference_mode()
+    def test_split_long_prompt_matches_unsplit_grouped_attention(self) -> None:
+        from vllm_mlu import mlu_config
+
+        from vllm_gr.v1.attention.backends.beam_attn_mlu import (
+            MLUBeamAttentionImpl,
+            _supports_mlu_short_suffix,
+        )
+        from vllm_gr.v1.worker.mlu.parent_kv import MLUGroupedParentKVSession, MLUParentKVPool
+
+        if not _supports_mlu_short_suffix(_HEAD_SIZE):
+            self.skipTest("requires MLU Triton")
+        device = torch.device("mlu")
+        width = 32
+        lengths = (2048, 2049, 2079, 2080)
+        blocks = []
+        offset = 0
+        for length in lengths:
+            pages = (length + _BLOCK_SIZE - 1) // _BLOCK_SIZE
+            blocks.append(torch.arange(offset, offset + pages, device=device, dtype=torch.int32))
+            offset += pages
+        generator = torch.Generator().manual_seed(819)
+
+        def rand(*shape):
+            return torch.randn(shape, generator=generator).to(device=device, dtype=torch.bfloat16)
+
+        cache = rand(offset, _KV_HEADS, _BLOCK_SIZE, 2 * _HEAD_SIZE)
+        with patch.object(mlu_config, "_MLU_CONFIG", mlu_config.MluConfig()):
+            impl = MLUBeamAttentionImpl(
+                num_heads=_QUERY_HEADS,
+                head_size=_HEAD_SIZE,
+                scale=_SCALE,
+                num_kv_heads=_KV_HEADS,
+                alibi_slopes=None,
+                sliding_window=None,
+                kv_cache_dtype="auto",
+            )
+        layer = SimpleNamespace(layer_name="split", impl=impl, kv_cache=cache)
+        sessions = [
+            MLUParentKVPool(
+                {layer.layer_name: layer},
+                (4,),
+                width=width,
+                max_model_len=max(lengths) + 2,
+                group_prompt_attention=True,
+                split_long_prefix=split,
+                group_w32_prompt_attention=True,
+            ).begin(tuple(blocks), lengths)
+            for split in (False, True)
+        ]
+        self.assertTrue(all(isinstance(session, MLUGroupedParentKVSession) for session in sessions))
+        unsplit, split = sessions
+        self.assertIsNone(unsplit.split_prefix)
+        plan = split.split_prefix
+        self.assertIsNotNone(plan)
+        self.assertEqual(
+            plan.kv_offsets.tolist(), [0, 1024, 2048, 3072, 4112, 5136, 6161, 7216, 8256]
+        )
+        self.assertEqual(plan.max_length, 1055)
+        self.assertEqual(plan.block_tables[4, 0].item(), 64)
+
+        rows = len(lengths) * width
+        parents = torch.arange(width, device=device, dtype=torch.int32).repeat(len(lengths)) // 2
+        active = torch.ones(rows, device=device, dtype=torch.bool)
+        active[width - 1 :: width] = False
+        parents.masked_fill_(~active, -1)
+        for depth in (1, 2):
+            query = rand(rows, _QUERY_HEADS, _HEAD_SIZE)
+            key = rand(rows, _KV_HEADS, _HEAD_SIZE)
+            value = rand(rows, _KV_HEADS, _HEAD_SIZE)
+            outputs = []
+            for session in sessions:
+                with session.decode(depth, parents, active):
+                    outputs.append(
+                        impl.forward(
+                            layer, query, key, value, cache, None, output=torch.empty_like(query)
+                        )
+                    )
+            torch.testing.assert_close(outputs[1], outputs[0], atol=0.02, rtol=0)
+            torch.testing.assert_close(
+                outputs[1][~active], torch.zeros_like(outputs[1][~active]), atol=0, rtol=0
+            )
 
     def test_short_wide_batch_preserves_native_dense_geometry(self) -> None:
         from vllm_gr.v1.worker.mlu.native_decode import MLUBatchedNativeBeamDecode

@@ -100,6 +100,14 @@ class MLUParentKVDecodeContext:
 
 
 @dataclass(frozen=True, slots=True)
+class MLUSplitPromptPrefix:
+    block_tables: torch.Tensor
+    query_offsets: torch.Tensor
+    kv_offsets: torch.Tensor
+    max_length: int
+
+
+@dataclass(frozen=True, slots=True)
 class MLUGroupedParentKVDecodeContext:
     native_kv: Mapping[str, tuple[torch.Tensor, torch.Tensor]]
     layer_indices: Mapping[str, int]
@@ -114,6 +122,7 @@ class MLUGroupedParentKVDecodeContext:
     max_prompt_length: int
     depth: int
     parent_ids: torch.Tensor | None = None
+    split_prefix: MLUSplitPromptPrefix | None = None
 
 
 @dataclass(frozen=True)
@@ -1341,17 +1350,35 @@ class MLUBeamAttentionImpl(TMOFlashAttentionImpl):
         name = layer.layer_name
         prefix_k, prefix_v = decode.native_kv[name]
         query = query.contiguous()
-        prefix, prefix_lse = self._attend(
-            query,
-            prefix_k,
-            prefix_v,
-            output,
-            decode.prefix_query_offsets,
-            decode.prefix_kv_offsets,
-            decode.max_prompt_length,
-            decode.prefix_tables,
-            max_query_length=decode.width,
-        )
+        if decode.split_prefix is None:
+            prefix, prefix_lse = self._attend(
+                query,
+                prefix_k,
+                prefix_v,
+                output,
+                decode.prefix_query_offsets,
+                decode.prefix_kv_offsets,
+                decode.max_prompt_length,
+                decode.prefix_tables,
+                max_query_length=decode.width,
+            )
+        else:
+            from .beam_prefix_mlu import merge_mlu_prefix_pair
+
+            split = decode.split_prefix
+            split_query = query.repeat(2, 1, 1)
+            partial, partial_lse = self._attend(
+                split_query,
+                prefix_k,
+                prefix_v,
+                torch.empty_like(split_query),
+                split.query_offsets,
+                split.kv_offsets,
+                split.max_length,
+                split.block_tables,
+                max_query_length=decode.width,
+            )
+            prefix, prefix_lse = merge_mlu_prefix_pair(output, partial, partial_lse)
 
         suffix_k, suffix_v = decode.suffix_kv[decode.layer_indices[name]].unbind(0)
         depth = decode.depth

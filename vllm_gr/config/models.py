@@ -76,6 +76,10 @@ class DeploymentOptions:
     """Use shared paged KV for Beam Decode on a supported MLU profile."""
     mlu_streaming_head: bool = False
     """Project and normalize wide Catalog Beam Decode logits in vocabulary tiles."""
+    mlu_split_long_prefix: bool = False
+    """Split long paged Prompt Attention in the MLU Eager Beam path."""
+    mlu_grouped_w32_decode: bool = False
+    """Opt in to native Prefill output and grouped Attention for W32 Eager Beam."""
 
     @classmethod
     def from_mapping(cls, data: Mapping) -> DeploymentOptions:
@@ -129,6 +133,8 @@ class DeploymentOptions:
             "prefill_graph_enabled",
             "mlu_paged_decode",
             "mlu_streaming_head",
+            "mlu_split_long_prefix",
+            "mlu_grouped_w32_decode",
             "npu_stage_lm_head",
             "prefix_calibration",
         ):

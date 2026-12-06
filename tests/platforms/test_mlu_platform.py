@@ -787,6 +787,10 @@ class ModelRunnerTest(TestCase):
             native_prompts=(prompt,),
         )
         runner.model = SimpleNamespace(compute_logits=lambda hidden: hidden + 1)
+        runner.vllm_config = SimpleNamespace(
+            cache_config=SimpleNamespace(enable_prefix_caching=True)
+        )
+        runner._gr_parent_kv = SimpleNamespace(uses_grouped_prompt_attention=True)
         runner._parent_kv_admits = Mock(return_value=True)
         pool = Mock(spec=MLUNativeBeamDecode)
         pool.score.return_value = torch.tensor([[8, 9]])
@@ -820,7 +824,7 @@ class ModelRunnerTest(TestCase):
             )
         pool.score.assert_called_once_with(runner, prompt, prefixes, 1)
 
-    def test_gr_prefill_projects_cached_batch_in_caller_order(self) -> None:
+    def test_gr_prefill_projects_admitted_native_batch_in_caller_order(self) -> None:
         import torch
 
         from vllm_gr.v1.worker.mlu.model_runner import MLUGRModelRunner
@@ -828,13 +832,18 @@ class ModelRunnerTest(TestCase):
 
         request_ids = ("first", "second", "third", "fourth")
         prompt_lengths = (17, 33, 19, 21)
-        for width, cached, native_indices, expected_rows in (
-            (4, (0, 0, 0, 0), (0, 21, 38, 41), (38, 0, 41, 21)),
-            (32, (16, 32, 16, 16), (0, 5, 6, 9), (6, 0, 9, 5)),
-            (128, (0, 32, 16, 0), (0, 21, 38, 41), (38, 0, 41, 21)),
+        for width, prefix_cache, cached, native_indices in (
+            (4, False, (0, 0, 0, 0), (32, 53, 70, 89)),
+            (4, True, (0, 0, 0, 0), (32, 53, 70, 89)),
+            (32, True, (16, 32, 16, 16), (0, 5, 6, 9)),
+            (128, True, (0, 32, 16, 0), (0, 21, 38, 41)),
         ):
-            with self.subTest(width=width, cached=cached):
+            with self.subTest(width=width, prefix_cache=prefix_cache, cached=cached):
                 runner = object.__new__(MLUGRModelRunner)
+                runner.vllm_config = SimpleNamespace(
+                    cache_config=SimpleNamespace(enable_prefix_caching=prefix_cache)
+                )
+                expected_rows = [native_indices[index] for index in (2, 0, 3, 1)]
                 prompts = tuple(
                     torch.full((length,), i, dtype=torch.int32)
                     for i, length in enumerate(prompt_lengths)
@@ -847,7 +856,7 @@ class ModelRunnerTest(TestCase):
                         batch_prefixes=torch.empty((4, 1, 0), dtype=torch.int32),
                     ),
                 )
-                runner._gr_parent_kv = SimpleNamespace(uses_grouped_prompt_attention=True)
+                runner._gr_parent_kv = SimpleNamespace(uses_grouped_prompt_attention=prefix_cache)
                 runner.model = SimpleNamespace(
                     compute_logits=Mock(side_effect=lambda rows: rows + 1)
                 )
@@ -883,22 +892,32 @@ class ModelRunnerTest(TestCase):
                 with patch.object(runner, "postprocess_num_computed_tokens") as postprocess:
                     torch.testing.assert_close(
                         runner._prefill_logits(scheduled, native_prefill),
-                        hidden[list(expected_rows)] + 1,
+                        hidden[expected_rows] + 1,
                     )
                     postprocess.assert_called_once_with(native_batch)
                 pool.score.assert_not_called()
                 self.assertIsNone(runner.execute_model_state)
 
-                runner._gr_owner.state.beam_width = 32
                 runner._gr_parent_kv.uses_grouped_prompt_attention = False
-                runner.model.compute_logits.reset_mock()
-                with patch.object(runner, "postprocess_num_computed_tokens"):
-                    torch.testing.assert_close(
-                        runner._prefill_logits(scheduled, native_prefill),
-                        torch.arange(4, dtype=torch.int32)[:, None].expand(4, 2),
+                for width, opt_in in ((4, False), (32, False), (32, True)):
+                    runner._gr_owner.state.beam_width = width
+                    runner._gr_loaded_config = SimpleNamespace(
+                        deployment=SimpleNamespace(mlu_grouped_w32_decode=opt_in)
                     )
-                self.assertEqual(pool.score.call_count, 4)
-                runner.model.compute_logits.assert_not_called()
+                    runner.model.compute_logits.reset_mock()
+                    pool.score.reset_mock()
+                    reuse_prefill = not prefix_cache and (width == 4 or opt_in)
+                    expected = (
+                        hidden[expected_rows] + 1
+                        if reuse_prefill
+                        else torch.arange(4, dtype=torch.int32)[:, None].expand(4, 2)
+                    )
+                    with patch.object(runner, "postprocess_num_computed_tokens"):
+                        torch.testing.assert_close(
+                            runner._prefill_logits(scheduled, native_prefill), expected
+                        )
+                    self.assertEqual(pool.score.call_count, 0 if reuse_prefill else 4)
+                    self.assertEqual(runner.model.compute_logits.call_count, int(reuse_prefill))
 
     def test_cached_parent_kv_rebinds_only_changed_prompt_pages(self) -> None:
         import torch

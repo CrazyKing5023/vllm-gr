@@ -133,7 +133,12 @@ def create_engine_config(self, usage_context=None, headless=False):
         )
     service = get_current_gr_platform()
     if service.backend_id != "mlu":
-        for option in ("mlu_paged_decode", "mlu_streaming_head"):
+        for option in (
+            "mlu_paged_decode",
+            "mlu_streaming_head",
+            "mlu_split_long_prefix",
+            "mlu_grouped_w32_decode",
+        ):
             if getattr(effective_gr_config.deployment, option):
                 raise ValueError(f"gr.{option} requires the MLU backend")
     needs_worker = (

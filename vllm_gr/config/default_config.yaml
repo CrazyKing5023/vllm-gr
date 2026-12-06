@@ -110,3 +110,5 @@ gr:
   # MLU: single-pass paged Beam Decode
   mlu_paged_decode: false                  # Enable paged KV for single-request MLU Beam. Eligible atomic batches select it automatically.
   mlu_streaming_head: false                # Opt in to tiled LM-head scoring for wide MLU Catalog Beam Decode.
+  mlu_split_long_prefix: false             # Opt in to splitting long Prompt Attention for MLU Eager Beam Decode.
+  mlu_grouped_w32_decode: false            # Opt in to native Prefill output and grouped Attention for MLU W32 Eager Beam.

@@ -174,6 +174,8 @@ can use either ModelRunner on CUDA within the supported scope. The names
 | `gr.worker_decision` | `true` enables worker-side Beam selection. `null` uses the platform default. |
 | `gr.mlu_paged_decode` | Enable [paged Beam Decode on MLU](../getting_started/installation/mlu.md#paged-beam-decode) for BF16 Qwen3 profiles with maximum W of 4, 32, or 128. Defaults to `false` for B1-only deployments. MLU enables it automatically when `gr.beam_batch_sizes` includes a size greater than one. |
 | `gr.mlu_streaming_head` | Opt in to [tiled LM-head scoring on MLU](../getting_started/installation/mlu.md#wide-eager-beam-scoring) for unquantized Qwen3 Catalog Beam Decode with TP=1 and W32 or W128. Defaults to `false`. |
+| `gr.mlu_split_long_prefix` | Opt in to [split Prompt Attention on MLU](../getting_started/installation/mlu.md#split-long-prompt-attention) for eligible Eager Catalog Beam Decode. Defaults to `false`. |
+| `gr.mlu_grouped_w32_decode` | Opt in to [native Prefill output and grouped Attention](../getting_started/installation/mlu.md#narrow-eager-catalog-beam) for W32 Eager Catalog Beam Decode with Prefix Cache disabled. Defaults to `false`. |
 | `gr.enable_radix_topk` | `true` opts into Radix Top-K for fixed-width CUDA Beam Decode. Defaults to `false`. |
 | `gr.max_decode_steps` | Generation capacity, excluding begin and end markers. It must cover the width lists and defaults to 3. |
 
