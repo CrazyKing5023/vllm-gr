@@ -72,7 +72,7 @@ from .native_decode import (
     uses_native_decode,
 )
 from .parent_kv import (
-    ONEREC_GROUPED_PARENT_KV_WIDTHS,
+    GROUPED_ONLY_PARENT_KV_WIDTHS,
     MLUGroupedParentKVSession,
     MLUParentKVPool,
     MLUParentKVSession,
@@ -356,7 +356,7 @@ class MLUGRModelRunner(MLUModelRunner):
                     group_w32_prompt_attention=gr.deployment.mlu_grouped_w32_decode,
                     split_long_prefix=(
                         gr.deployment.mlu_split_long_prefix
-                        and gr.beam_max_width not in ONEREC_GROUPED_PARENT_KV_WIDTHS
+                        and gr.beam_max_width not in GROUPED_ONLY_PARENT_KV_WIDTHS
                         and not gr.beam_graph_enabled
                         and not self.vllm_config.cache_config.enable_prefix_caching
                     ),
@@ -502,7 +502,7 @@ class MLUGRModelRunner(MLUModelRunner):
             prefix_caching = self.vllm_config.cache_config.enable_prefix_caching
             if (
                 width == 128
-                or width in ONEREC_GROUPED_PARENT_KV_WIDTHS
+                or width in GROUPED_ONLY_PARENT_KV_WIDTHS
                 or (prefix_caching and parent_pool.uses_grouped_prompt_attention)
                 or (
                     not prefix_caching
@@ -626,7 +626,7 @@ class MLUGRModelRunner(MLUModelRunner):
             all(0 < length <= max_prompt_length for length in stage.num_prompt_tokens_by_request)
             and params.max_tokens == CONSTRAINT_TABLE_MAX_DECODE_STEPS
             and (
-                width in ONEREC_GROUPED_PARENT_KV_WIDTHS
+                width in GROUPED_ONLY_PARENT_KV_WIDTHS
                 or (
                     params.dynamic_beam_widths in (None, fixed_widths)
                     and params.per_parent_beam_widths in (None, fixed_widths)
@@ -687,6 +687,13 @@ class MLUGRModelRunner(MLUModelRunner):
         if scorer is not None:
             self._record_streaming_head(scorer, logits is not None)
         if logits is None:
+            if depth == 1 and graph is None and self._gr_align_catalog_vocab_window:
+                input_width = BeamBatchExecutionView.from_stage_metadata(stage).input_width
+                batch, width = state.batch_size, state.beam_width
+                if input_width < width:
+                    # Project only the rows that Beam selection will consume.
+                    hidden = hidden.reshape(batch, width, -1)[:, :input_width]
+                    hidden = hidden.reshape(batch * input_width, -1).contiguous()
             logits = self.model.compute_logits(hidden).contiguous()
         self._gr_parent_kv_forwards += 1
         self._gr_parent_kv_rows += rows

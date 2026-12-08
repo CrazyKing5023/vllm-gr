@@ -1439,11 +1439,21 @@ class ModelRunnerTest(TestCase):
             patch.object(_mlu_ops, "flash_attention", Mock(), create=True),
             patch.object(_mlu_ops, "single_query_cached_kv_attn", Mock(), create=True),
         ):
-            self.assertEqual(parent_kv_batch_sizes(gr, config, 16, sentinel.device), (1, 4, 8))
-            self.assertEqual(parent_kv_batch_sizes(gr, config, 32, sentinel.device), ())
+            for width in (64, 128, 256, 512):
+                first = min(width, 256)
+                with (
+                    self.subTest(width=width),
+                    patch.object(gr, "beam_max_width", width),
+                    patch.object(deployment, "beam_width", (first, width, width)),
+                    patch.object(deployment, "candidate_width", (first,) * 3),
+                    patch.object(deployment, "beam_batch_sizes", (1, 2, 4, 8)),
+                ):
+                    self.assertEqual(
+                        parent_kv_batch_sizes(gr, config, 16, sentinel.device), (1, 4, 8)
+                    )
+                    self.assertEqual(parent_kv_batch_sizes(gr, config, 32, sentinel.device), ())
             for obj, field, value in (
-                (gr, "beam_max_width", 64),
-                (gr, "beam_max_width", 256),
+                (gr, "beam_max_width", 32),
                 (gr, "beam_graph_enabled", True),
                 (deployment, "prefill_graph_enabled", True),
                 (deployment, "mlu_streaming_head", True),

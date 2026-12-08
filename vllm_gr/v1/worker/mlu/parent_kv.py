@@ -39,8 +39,9 @@ if TYPE_CHECKING:
     from vllm_gr.config import GRConfig
 
 _SUPPORTED_BATCHES = (1, 4, 8)
-ONEREC_GROUPED_PARENT_KV_WIDTHS = (64, 256, 512)
-_SUPPORTED_WIDTHS = (4, 32, 128, *ONEREC_GROUPED_PARENT_KV_WIDTHS)
+GROUPED_ONLY_PARENT_KV_WIDTHS = (64, 256, 512)
+_SUPPORTED_WIDTHS = (4, 32, 128, *GROUPED_ONLY_PARENT_KV_WIDTHS)
+_QWEN3_PARENT_KV_WIDTHS = (128, *GROUPED_ONLY_PARENT_KV_WIDTHS)
 _ONEREC_VOCAB_SIZE = 176384
 _PAGE_SIZE = 16
 _REFERENCE_PROMPT_LENGTH = 1024
@@ -64,7 +65,7 @@ def supports_qwen3_parent_kv(gr: GRConfig, config: VllmConfig, device: torch.dev
     """Check the supported stock Qwen3-0.6B incremental Decode profile."""
     deployment = gr.deployment
     if (
-        gr.beam_max_width != 128
+        gr.beam_max_width not in _QWEN3_PARENT_KV_WIDTHS
         or gr.beam_graph_enabled
         or deployment.prefill_graph_enabled
         or deployment.mlu_streaming_head
@@ -114,7 +115,7 @@ def parent_kv_batch_sizes(
         return ()
 
     deployment = gr.deployment
-    if width in ONEREC_GROUPED_PARENT_KV_WIDTHS:
+    if width in GROUPED_ONLY_PARENT_KV_WIDTHS:
         # The grouped pool uses native Prompt pages and fixed physical rows.
         # Logical stage widths and candidate K may vary within those rows.
         if not _supports_grouped_prompt_attention(width):
@@ -256,16 +257,32 @@ class MLUGroupedParentKVSession:
     ) -> AbstractContextManager[None]:
         return _activate_decode(self.decode_context(depth, parent_ids, active_rows))
 
+    def _reorder_unshared_kv(
+        self, beam_index: torch.Tensor, active_rows: torch.Tensor
+    ) -> torch.Tensor:
+        # Both paths stage the parent's first token before the next forward.
+        active_rows = active_rows & (beam_index >= 0) & (beam_index < self.width)
+        if _supports_mlu_short_suffix(self.suffix_kv.shape[-1]):
+            from vllm_gr.ops.mlu.beam_kv_reorder import select_unshared_kv_fused
+
+            if select_unshared_kv_fused(
+                beam_index, active_rows, self.suffix_kv, self.gathered_parents, self.width
+            ):
+                return active_rows
+
+        first_tokens = self.suffix_kv[:, :, :, 0]
+        local = torch.where(active_rows, beam_index, 0).view(-1, self.width)
+        global_rows = (local + self.prefix_query_offsets[:-1, None]).flatten().long()
+        torch.index_select(first_tokens, 2, global_rows, out=self.gathered_parents)
+        first_tokens.copy_(self.gathered_parents)
+        return active_rows
+
     def decode_context(
         self, depth: int, parent_ids: torch.Tensor, active_rows: torch.Tensor
     ) -> MLUGroupedParentKVDecodeContext:
         fused = _supports_mlu_short_suffix(self.suffix_kv.shape[-1])
-        if depth == _DECODE_STEPS and not fused:
-            first_tokens = self.suffix_kv[:, :, :, 0]
-            local = torch.where(active_rows, parent_ids, 0).view(-1, self.width)
-            global_rows = (local + self.prefix_query_offsets[:-1, None]).flatten().long()
-            torch.index_select(first_tokens, 2, global_rows, out=self.gathered_parents)
-            first_tokens.copy_(self.gathered_parents)
+        if depth == _DECODE_STEPS:
+            active_rows = self._reorder_unshared_kv(parent_ids, active_rows)
         return MLUGroupedParentKVDecodeContext(
             native_kv=self.native_kv,
             layer_indices=self.layer_indices,
@@ -281,7 +298,6 @@ class MLUGroupedParentKVSession:
             width=self.width,
             max_prompt_length=self.max_prompt_length,
             depth=depth,
-            parent_ids=parent_ids if fused and depth == _DECODE_STEPS else None,
             split_prefix=self.split_prefix,
         )
 
@@ -291,7 +307,7 @@ class MLUParentKVPool:
 
     @staticmethod
     def _max_pages_per_request(width: int, max_model_len: int) -> int:
-        if width in ONEREC_GROUPED_PARENT_KV_WIDTHS:
+        if width in GROUPED_ONLY_PARENT_KV_WIDTHS:
             # Grouped Decode borrows the native prefix and only stores its private tokens.
             return (width * _DECODE_STEPS + _PAGE_SIZE - 1) // _PAGE_SIZE
         max_prompt = max_model_len - _DECODE_STEPS
@@ -316,7 +332,7 @@ class MLUParentKVPool:
         pages = max_batch * MLUParentKVPool._max_pages_per_request(width, max_model_len)
         kv_bytes = sum(spec.page_size_bytes for spec in specs.values())
         max_columns = (max_model_len + _PAGE_SIZE - 1) // _PAGE_SIZE
-        if width in ONEREC_GROUPED_PARENT_KV_WIDTHS:
+        if width in GROUPED_ONLY_PARENT_KV_WIDTHS:
             # One live prefix table, two request offsets, row offsets and prompt positions.
             geometry_bytes = (max_batch * (max_columns + 2) + 2 * rows + 3) * 4
         else:
@@ -343,7 +359,7 @@ class MLUParentKVPool:
         self._group_prompt_attention = (
             group_prompt_attention and _supports_grouped_prompt_attention(width)
         )
-        grouped_only = width in ONEREC_GROUPED_PARENT_KV_WIDTHS
+        grouped_only = width in GROUPED_ONLY_PARENT_KV_WIDTHS
         self.uses_grouped_prompt_attention = self._group_prompt_attention and (
             prefix_caching or width == 128 or grouped_only
         )

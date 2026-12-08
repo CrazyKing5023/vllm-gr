@@ -71,7 +71,7 @@ class MLUGRWorker(MLUWorker):
             uses_native_decode,
         )
         from .parent_kv import (
-            ONEREC_GROUPED_PARENT_KV_WIDTHS,
+            GROUPED_ONLY_PARENT_KV_WIDTHS,
             MLUParentKVPool,
             parent_kv_batch_sizes,
         )
@@ -118,7 +118,7 @@ class MLUGRWorker(MLUWorker):
             workspace = MLUPagedBeamKVPool.estimate_device_bytes(specs, width, max_model_len)
         else:
             workspace = 0
-        if specs and (not native_replay or width in ONEREC_GROUPED_PARENT_KV_WIDTHS):
+        if specs and (not native_replay or width in GROUPED_ONLY_PARENT_KV_WIDTHS):
             spec = next(iter(specs.values()))
             if str(spec.dtype) == "torch.bfloat16":
                 if not native_replay and supports_long_shared_tail(

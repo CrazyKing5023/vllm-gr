@@ -330,9 +330,12 @@ allocation and the existing Beam workspaces.
 ### Stock Qwen3-0.6B incremental Decode
 
 Stock Qwen3-0.6B automatically uses parent KV Decode for BF16 ModelRunner
-V2 Eager on MLU580, TP1 and PP1, three Catalog stages with a fixed Beam and
-candidate width of 128, and request batch sizes of 1, 4, or 8. Use KV with
-16-token pages, the native grouped prompt Attention operator, and
+V2 Eager on MLU580, TP1 and PP1, three Catalog stages, and request batch
+sizes of 1, 4, or 8. W128 uses fixed Beam and candidate widths of 128.
+W64, W256, and W512 use the grouped layout with configured stage-specific
+Beam and candidate widths. For W512, the Catalog can retain 256, 512, and
+512 beams with candidate width 256 at every stage. Use KV with 16-token
+pages, the native grouped prompt Attention operator, and
 unquantized weights. Disable Prefix Cache, Chunked Prefill, GR Graph,
 tiled LM-head scoring, split Prompt Attention, and LoRA.
 
@@ -386,9 +389,9 @@ reorder.
 
 When incremental parent KV Decode is eligible, the graph keys each Decode
 stage by its attention geometry and bound KV storage. Each replay stages
-that dispatch's token IDs, positions, page tables, lengths, parent IDs when
-used, and active mask before launch. Prompt-page preparation and any eager
-parent gather run before replay. Take a worker status snapshot with
+that dispatch's token IDs, positions, page tables, lengths, and active mask
+before launch. Prompt-page preparation and private KV reordering into child
+slots run before replay. Take a worker status snapshot with
 `engine.collective_rpc("gr_graph_status")` before and after repeated
 requests. Verify that both depths increase in each worker's
 `parent_kv.replays_by_depth` counters.

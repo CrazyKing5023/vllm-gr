@@ -180,6 +180,19 @@ class TestMLUConstraintBackend(unittest.TestCase):
                 device_logits, root_metadata
             )
             self.assertEqual(root_poison.tolist(), [False, False, True])
+            unscaled_metadata = self._metadata([[-1, -1, -1]] * 3, torch.ones(1), 0, 3)
+            reference, reference_poison = backend.select_admitted_with_invalid_rows(
+                device_logits, unscaled_metadata
+            )
+            unscaled, unscaled_poison = backend.select_admitted_with_invalid_rows(
+                device_logits, unscaled_metadata, unscaled=True
+            )
+            torch.testing.assert_close(unscaled.token_ids, reference.token_ids)
+            torch.testing.assert_close(unscaled.valid_mask, reference.valid_mask)
+            torch.testing.assert_close(unscaled_poison, reference_poison)
+            torch.testing.assert_close(
+                unscaled.logprobs, reference.logprobs, rtol=0, atol=0, equal_nan=True
+            )
             self.assertEqual(root.token_ids[0].tolist(), [1, 2, 0])
             self.assertEqual(root.valid_mask[0].tolist(), [True, True, False])
             torch.testing.assert_close(

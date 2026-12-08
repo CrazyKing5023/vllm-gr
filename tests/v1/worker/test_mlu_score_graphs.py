@@ -81,6 +81,7 @@ def test_parent_kv_graph_refreshes_replay_inputs(mlu_device, grouped):
         _activate_decode,
     )
     from vllm_gr.v1.worker.mlu.decode_graph import MLUBeamDecodeGraph
+    from vllm_gr.v1.worker.mlu.parent_kv import MLUGroupedParentKVSession
 
     def ints(values):
         return torch.tensor(values, dtype=torch.int32, device=mlu_device)
@@ -90,6 +91,8 @@ def test_parent_kv_graph_refreshes_replay_inputs(mlu_device, grouped):
     native = {"layer": (shared, shared)}
     query_offsets = ints([0, 1, 2, 3, 4])
     ids = ints([31, 32, 33, 34])
+    suffix = shared.new_empty((1, 2, 4, 2, 1, 1))
+    gathered = shared.new_empty((1, 2, 4, 1, 1))
 
     def forward(*, input_ids, positions):
         frame = _ACTIVE_DECODE.get()
@@ -97,7 +100,7 @@ def test_parent_kv_graph_refreshes_replay_inputs(mlu_device, grouped):
             page_ids = frame.prefix_tables[:, 0].repeat_interleave(frame.width).long()
             values = frame.native_kv["layer"][0][page_ids]
             values = values + frame.prefix_kv_offsets[1:].repeat_interleave(frame.width)
-            values = values + frame.parent_ids
+            values = values + frame.suffix_kv[0, 0, :, 0, 0, 0]
         else:
             values = frame.pages[frame.block_tables[:, 0].long()]
             values = values + frame.context_lengths + frame.private_slots
@@ -109,21 +112,26 @@ def test_parent_kv_graph_refreshes_replay_inputs(mlu_device, grouped):
             positions = ints([15 + step, 16, 31, 32 - step])
             mask = ints([int(step != 1), 1, 0, int(step != 2)]).bool()
             if grouped:
-                frame = MLUGroupedParentKVDecodeContext(
-                    native,
-                    layer_indices,
-                    shared,
-                    ints([[step, 0], [3 - step, 2]]),
-                    ints([0, 2, 4]),
-                    ints([0, 15 + step, 32]),
-                    query_offsets,
-                    query_offsets,
-                    mask,
-                    2,
-                    17,
-                    2,
-                    ints([step % 2, 0, 1, (step + 1) % 2]),
+                session = MLUGroupedParentKVSession(
+                    native_kv=native,
+                    layer_indices=layer_indices,
+                    suffix_kv=suffix,
+                    gathered_parents=gathered,
+                    prefix_tables=ints([[step, 0], [3 - step, 2]]),
+                    prefix_query_offsets=ints([0, 2, 4]),
+                    prefix_kv_offsets=ints([0, 15 + step, 32]),
+                    query_offsets=query_offsets,
+                    prompt_positions=positions,
+                    width=2,
+                    max_prompt_length=17,
                 )
+                suffix[:, :, :, 0, 0, 0].copy_(ints([2 + step, 5 + step, 7 + step, 9 + step]))
+                parents = ints([step % 2, 2 if step == 2 else 0, -1, (step + 1) % 2])
+                frame = session.decode_context(2, parents, mask)
+                expected_mask = mask.clone()
+                if step == 2:
+                    expected_mask[1] = False
+                torch.testing.assert_close(frame.active_rows, expected_mask)
             else:
                 frame = MLUParentKVDecodeContext(
                     layer_indices,

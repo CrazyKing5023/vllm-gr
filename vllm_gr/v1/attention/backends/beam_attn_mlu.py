@@ -121,7 +121,6 @@ class MLUGroupedParentKVDecodeContext:
     width: int
     max_prompt_length: int
     depth: int
-    parent_ids: torch.Tensor | None = None
     split_prefix: MLUSplitPromptPrefix | None = None
 
 
@@ -1397,7 +1396,6 @@ class MLUBeamAttentionImpl(TMOFlashAttentionImpl):
                 decode.active_rows,
                 self.scale,
                 depth,
-                parent_ids=decode.parent_ids,
                 beam_width=decode.width,
             )
             return output

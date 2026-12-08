@@ -186,19 +186,16 @@ class TestMLUBeamAttention(unittest.TestCase):
 
     @torch.inference_mode()
     def test_grouped_parent_kv_matches_dense_ragged_and_keeps_native_pages(self) -> None:
-        from vllm_gr.v1.worker.mlu.parent_kv import ONEREC_GROUPED_PARENT_KV_WIDTHS
+        from vllm_gr.v1.worker.mlu.parent_kv import GROUPED_ONLY_PARENT_KV_WIDTHS
 
-        for width in (4, 32, 128, *ONEREC_GROUPED_PARENT_KV_WIDTHS):
+        for width in (4, 32, 128, *GROUPED_ONLY_PARENT_KV_WIDTHS):
             with self.subTest(width=width):
                 self._check_grouped_parent_kv(width)
 
     def _check_grouped_parent_kv(self, width: int) -> None:
         from vllm_mlu import mlu_config
 
-        from vllm_gr.v1.attention.backends.beam_attn_mlu import (
-            MLUBeamAttentionImpl,
-            _supports_mlu_short_suffix,
-        )
+        from vllm_gr.v1.attention.backends.beam_attn_mlu import MLUBeamAttentionImpl
         from vllm_gr.v1.worker.mlu.parent_kv import (
             MLUGroupedParentKVSession,
             MLUParentKVPool,
@@ -274,6 +271,14 @@ class TestMLUBeamAttention(unittest.TestCase):
             v = random_bf16(rows, _KV_HEADS, _HEAD_SIZE)
             query, key, value = (t.to(device) for t in (q, k, v))
             with session.decode(depth, parent_ids, active_device):
+                if depth == 2:
+                    assert first_slots is not None
+                    offsets = torch.arange(0, rows, width).repeat_interleave(width)
+                    sources = parents.masked_fill(~active, 0) + offsets
+                    expected_slots = first_slots.index_select(2, sources)
+                    torch.testing.assert_close(
+                        session.suffix_kv[:, :, :, 0].cpu(), expected_slots, atol=0, rtol=0
+                    )
                 out = impl.forward(
                     layer, query, key, value, cache, None, output=torch.empty_like(query)
                 )
@@ -305,16 +310,14 @@ class TestMLUBeamAttention(unittest.TestCase):
                     rtol=0,
                 )
             first = (k, v)
-            if depth == 1 and _supports_mlu_short_suffix(_HEAD_SIZE):
-                first_slots = session.suffix_kv[:, :, :, 0].clone()
-        if first_slots is not None:
-            torch.testing.assert_close(session.suffix_kv[:, :, :, 0], first_slots, atol=0, rtol=0)
+            if depth == 1:
+                first_slots = session.suffix_kv[:, :, :, 0].cpu()
         torch.testing.assert_close(cache.cpu(), native, atol=0, rtol=0)
 
     @torch.inference_mode()
     def test_grouped_only_parent_kv_reserves_private_suffix_storage(self) -> None:
         from vllm_gr.v1.worker.mlu.parent_kv import (
-            ONEREC_GROUPED_PARENT_KV_WIDTHS,
+            GROUPED_ONLY_PARENT_KV_WIDTHS,
             MLUGroupedParentKVSession,
             MLUParentKVPool,
         )
@@ -331,7 +334,7 @@ class TestMLUBeamAttention(unittest.TestCase):
             "vllm_gr.v1.worker.mlu.parent_kv._native_prefix_caches",
             return_value={"layer": (key, value)},
         ):
-            for width in ONEREC_GROUPED_PARENT_KV_WIDTHS:
+            for width in GROUPED_ONLY_PARENT_KV_WIDTHS:
                 with self.subTest(width=width):
                     pool = MLUParentKVPool(
                         {},

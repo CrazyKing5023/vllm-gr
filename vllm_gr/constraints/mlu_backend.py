@@ -184,7 +184,8 @@ class MLUConstraintBackend:
         )
         if invalid_rows is None:
             scored_logits = self._logical_score_logits(logits)
-            invalid_rows = (scored_logits.isnan() | scored_logits.isposinf()).any(dim=1)
+            # BF16 isposinf can copy the entire logits window to CPU.
+            invalid_rows = (scored_logits.isnan() | scored_logits.eq(float("inf"))).any(dim=1)
         return candidates, invalid_rows
 
     @torch.no_grad()
@@ -232,7 +233,8 @@ class MLUConstraintBackend:
             logprobs = score_selected_tokens(
                 scored_logits, token_ids, valid_mask, metadata.temperatures, vocab_offset=offset
             )
-            invalid_rows = (scored_logits.isnan() | scored_logits.isposinf()).any(dim=1)
+            # BF16 isposinf can copy the entire logits window to CPU.
+            invalid_rows = (scored_logits.isnan() | scored_logits.eq(float("inf"))).any(dim=1)
         candidates = build_constraint_output(
             token_ids, logprobs, valid_mask, logits=logits, top_k=1
         )
@@ -278,13 +280,18 @@ class MLUConstraintBackend:
                 None if unscaled else metadata.temperatures,
                 vocab_offset=offset,
             )
-        if scored is None:
+        if scored is not None:
+            logprobs, invalid_rows = scored
+        elif unscaled and window is not None:
+            # Get row validity from the same reduction used for scoring.
+            logprobs, invalid_rows = score_unscaled_selected_tokens(
+                scored_logits, token_ids, valid_mask, vocab_offset=offset
+            )
+        else:
             logprobs = score_selected_tokens(
                 scored_logits, token_ids, valid_mask, metadata.temperatures, vocab_offset=offset
             )
             invalid_rows = None
-        else:
-            logprobs, invalid_rows = scored
         return (
             build_constraint_output(
                 token_ids, logprobs.contiguous(), valid_mask, logits=logits, top_k=metadata.top_k

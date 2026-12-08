@@ -84,8 +84,6 @@ def _parent_kv_bindings(frame: _ParentKVFrame) -> tuple[tuple, dict[str, torch.T
             prefix_kv_offsets=frame.prefix_kv_offsets,
             suffix_kv_offsets=frame.suffix_kv_offsets,
         )
-        if frame.parent_ids is not None:
-            bindings["parent_ids"] = frame.parent_ids
         pool = frame.suffix_kv
         geometry = (id(frame.native_kv), frame.width, frame.max_prompt_length)
     else:
