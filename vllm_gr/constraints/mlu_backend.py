@@ -20,8 +20,16 @@ from vllm_gr.constraints.backend import (
     build_constraint_output,
     validate_select_inputs,
 )
-from vllm_gr.constraints.scoring import score_selected_tokens, score_unscaled_selected_tokens
-from vllm_gr.constraints.table import ConstraintTable, token_id_window, validate_constraint_table
+from vllm_gr.constraints.scoring import (
+    INVALID_LOGIT,
+    score_selected_tokens,
+    score_unscaled_selected_tokens,
+)
+from vllm_gr.constraints.table import (
+    ConstraintTable,
+    token_id_window,
+    validate_constraint_table,
+)
 
 
 def _has_catalog_scorer(logits: torch.Tensor) -> bool:
@@ -29,6 +37,14 @@ def _has_catalog_scorer(logits: torch.Tensor) -> bool:
     return (
         logits.device.type == "mlu" and logits.shape[1] >= 4096 and find_spec("triton") is not None
     )
+
+
+def _bf16_full_logsumexp(logits: torch.Tensor) -> torch.Tensor:
+    # A BF16 max is already an input value. Promote the subtraction and
+    # keep the same FP32 exp, sum and log sequence as Torch logsumexp.
+    peak = logits.amax(dim=1, keepdim=True).float()
+    peak.masked_fill_(peak.abs() == float("inf"), 0.0)
+    return (logits - peak).exp_().sum(dim=1, keepdim=True).log_().add_(peak)
 
 
 class MLUConstraintBackend:
@@ -103,6 +119,7 @@ class MLUConstraintBackend:
         metadata: ConstraintMetadata,
         *,
         compact_single_child: bool = False,
+        compact_to_degree: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         prefixes = metadata.prefix_token_ids
         table = self._info.table_metadata
@@ -151,7 +168,7 @@ class MLUConstraintBackend:
             ends = offsets.index_select(0, positions + 1).long()
             counts = (ends - starts).masked_fill(~has_prefix, 0)
 
-        width = max(metadata.top_k, max_degree)
+        width = max_degree if compact_to_degree else max(metadata.top_k, max_degree)
         slots = torch.arange(width, dtype=torch.long, device=self._device)
         mask = slots < counts[:, None]
         indices = (starts[:, None] + slots).clamp_max(values.numel() - 1)
@@ -179,8 +196,35 @@ class MLUConstraintBackend:
         self, logits: torch.Tensor, metadata: ConstraintMetadata, *, unscaled: bool = False
     ) -> tuple[ConstraintOutput, torch.Tensor]:
         """Score admitted candidates and detect NaN/+Inf even in empty buckets."""
+        return self._select_admitted_with_invalid_rows(logits, metadata, unscaled=unscaled)
+
+    def select_compact_decode_admitted(
+        self,
+        logits: torch.Tensor,
+        metadata: ConstraintMetadata,
+        *,
+        min_candidates_per_parent: int,
+        unscaled: bool = False,
+    ) -> tuple[ConstraintOutput, torch.Tensor]:
+        """Return the narrower decode bucket if it can fill the worker's output."""
+        return self._select_admitted_with_invalid_rows(
+            logits, metadata, unscaled=unscaled, compact_min_width=min_candidates_per_parent
+        )
+
+    def _select_admitted_with_invalid_rows(
+        self,
+        logits: torch.Tensor,
+        metadata: ConstraintMetadata,
+        *,
+        unscaled: bool,
+        compact_min_width: int | None = None,
+    ) -> tuple[ConstraintOutput, torch.Tensor]:
         candidates, invalid_rows = self._select(
-            logits, metadata, check_trie_id_range=False, unscaled=unscaled
+            logits,
+            metadata,
+            check_trie_id_range=False,
+            unscaled=unscaled,
+            compact_min_width=compact_min_width,
         )
         if invalid_rows is None:
             scored_logits = self._logical_score_logits(logits)
@@ -248,6 +292,7 @@ class MLUConstraintBackend:
         *,
         check_trie_id_range: bool,
         unscaled: bool = False,
+        compact_min_width: int | None = None,
     ) -> tuple[ConstraintOutput, torch.Tensor | None]:
         tensors = self._tensors
         if tensors is None:
@@ -258,7 +303,20 @@ class MLUConstraintBackend:
             logits, metadata, self._info, check_trie_id_range=check_trie_id_range
         )
 
-        candidate_ids, candidate_mask = self._candidates(tensors, metadata)
+        window = self.active_catalog_vocab_window
+        # K256 uses Torch on this backend. Work on the actual prefix bucket
+        # while retaining the same full-vocabulary normalizer.
+        compact_bucket = (
+            unscaled
+            and window is None
+            and logits.dtype == torch.bfloat16
+            and metadata.current_step == 1
+            and metadata.top_k == 256
+            and 0 < self._info.table_metadata.max_prefix1_degree < metadata.top_k
+        )
+        candidate_ids, candidate_mask = self._candidates(
+            tensors, metadata, compact_to_degree=compact_bucket
+        )
         scores = logits.gather(1, candidate_ids.long()).float()
         scores.masked_fill_(~candidate_mask | scores.isnan(), float("-inf"))
         # Canonical buckets contain ascending legal IDs followed by padding.
@@ -267,10 +325,9 @@ class MLUConstraintBackend:
         valid_mask = candidate_mask.gather(1, order).contiguous()
         token_ids = candidate_ids.gather(1, order).masked_fill(~valid_mask, 0).contiguous()
         scored_logits = self._logical_score_logits(logits)
-        window = self.active_catalog_vocab_window
         offset = 0 if window is None else window[0]
         scored = None
-        if metadata.current_step > 0 and _has_catalog_scorer(scored_logits):
+        if not compact_bucket and metadata.current_step > 0 and _has_catalog_scorer(scored_logits):
             from vllm_gr.ops.mlu import beam_catalog_score
 
             scored = beam_catalog_score.score_selected_tokens_mlu(
@@ -282,19 +339,37 @@ class MLUConstraintBackend:
             )
         if scored is not None:
             logprobs, invalid_rows = scored
-        elif unscaled and window is not None:
-            # Get row validity from the same reduction used for scoring.
+        elif unscaled and (
+            window is not None
+            or (scored_logits.dtype == torch.bfloat16 and scored_logits.is_contiguous())
+        ):
+            # Reuse the full FP32 reduction for row validity and skip unit scaling.
+            denominators = _bf16_full_logsumexp(scored_logits) if compact_bucket else None
             logprobs, invalid_rows = score_unscaled_selected_tokens(
-                scored_logits, token_ids, valid_mask, vocab_offset=offset
+                scored_logits,
+                token_ids,
+                valid_mask,
+                vocab_offset=offset,
+                log_denominators=denominators,
             )
         else:
             logprobs = score_selected_tokens(
                 scored_logits, token_ids, valid_mask, metadata.temperatures, vocab_offset=offset
             )
             invalid_rows = None
+        output_top_k = metadata.top_k
+        if compact_bucket:
+            bucket_width = token_ids.shape[1]
+            if compact_min_width is not None and bucket_width >= compact_min_width:
+                output_top_k = bucket_width
+            else:
+                padding = (0, output_top_k - bucket_width)
+                token_ids = torch.nn.functional.pad(token_ids, padding)
+                logprobs = torch.nn.functional.pad(logprobs, padding, value=INVALID_LOGIT)
+                valid_mask = torch.nn.functional.pad(valid_mask, padding, value=False)
         return (
             build_constraint_output(
-                token_ids, logprobs.contiguous(), valid_mask, logits=logits, top_k=metadata.top_k
+                token_ids, logprobs.contiguous(), valid_mask, logits=logits, top_k=output_top_k
             ),
             invalid_rows,
         )

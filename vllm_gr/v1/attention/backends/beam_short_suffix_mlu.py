@@ -33,6 +33,8 @@ def _merge_mlu_short_suffix(
     GROUP_SIZE: tl.constexpr,
     DIM: tl.constexpr,
     DEPTH: tl.constexpr,
+    BEAM_WIDTH: tl.constexpr,
+    SUFFIX_WIDTH: tl.constexpr,
     TILE: tl.constexpr,
 ):
     work = tl.program_id(0) * TILE + tl.arange(0, TILE)
@@ -59,8 +61,11 @@ def _merge_mlu_short_suffix(
     )
     score = tl.sum(q * key.to(tl.float32), axis=1) * SCALE
     peak = tl.maximum(prefix_lse, score)
+    cache_row = row
+    if BEAM_WIDTH != SUFFIX_WIDTH:
+        cache_row = row // BEAM_WIDTH * SUFFIX_WIDTH + row % BEAM_WIDTH
     cache_offset = (
-        row[:, None] * CACHE_STRIDES[0]
+        cache_row[:, None] * CACHE_STRIDES[0]
         + kv_head[:, None] * CACHE_STRIDES[2]
         + dim[None, :] * CACHE_STRIDES[3]
     )
@@ -189,12 +194,14 @@ def merge_mlu_short_suffix(
     depth: int,
     *,
     beam_width: int = 0,
+    suffix_width: int | None = None,
 ) -> None:
     """Merge a natural-log FP32 prefix state with one or two private tokens.
 
     Step one saves its token. Step two reads reordered history in child order.
     At the last step the current K/V is consumed directly from the projection.
     Output may alias the prefix result; every program owns distinct output rows.
+    A compact first step writes into each request's original private KV slots.
     """
     rows, heads, dim = query.shape
     kv_heads = key.shape[1]
@@ -251,7 +258,8 @@ def merge_mlu_short_suffix(
         )
         return
 
-    tile = 256 if depth == 1 and rows >= 512 else 128
+    # Preserve the D1 tile used for the physical KV bucket when query rows shrink.
+    tile = 256 if depth == 1 and parent_key.shape[0] >= 512 else 128
     _merge_mlu_short_suffix[(triton.cdiv(rows * heads, tile),)](
         query,
         key,
@@ -276,6 +284,8 @@ def merge_mlu_short_suffix(
         heads // kv_heads,
         dim,
         depth,
+        beam_width,
+        beam_width if suffix_width is None else suffix_width,
         tile,
         num_warps=1,
         num_stages=1,

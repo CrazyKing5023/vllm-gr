@@ -34,8 +34,8 @@ from vllm_gr.v1.beam.batch_contracts import (
     BeamBatchFailure,
     BeamBatchOutput,
     BeamBatchResult,
-    BeamRequestOutput,
     BeamOutputSequence,
+    BeamRequestOutput,
 )
 from vllm_gr.v1.beam.dispatch import (
     GR_RETIRE_OUTPUT_ATTR,
@@ -63,6 +63,8 @@ from vllm_gr.v1.worker.model_runner_patch import (
 from vllm_gr.v1.worker.runner import sample_gr_tokens
 
 from .beam_state import MLUBeamState
+from .compact_ffn_down import CompactFFNDownInvariant
+from .compact_rms_norm import preserve_compact_rms_norm
 from .decode_graph import MLUBeamDecodeGraph
 from .native_decode import (
     MLUBatchedNativeBeamDecode,
@@ -77,6 +79,7 @@ from .parent_kv import (
     MLUParentKVPool,
     MLUParentKVSession,
     parent_kv_batch_sizes,
+    supports_compact_onerec_first_decode,
     supports_qwen3_parent_kv,
 )
 from .prefill_graph import MLUBeamPrefillGraph
@@ -213,6 +216,8 @@ class MLUGRModelRunner(MLUModelRunner):
     _gr_parent_kv_forwards = 0
     _gr_parent_kv_rows = 0
     _gr_parent_kv_inherited_rows = 0
+    _gr_invariant_ffn_down_calls = 0
+    _gr_invariant_ffn_down_flag_updates = 0
     _gr_owner: _BeamOwner | None = None
     _last_gr_retirement: GRRetireMetadata | None = None
     _gr_streaming_head_stages = 0
@@ -662,8 +667,36 @@ class MLUGRModelRunner(MLUModelRunner):
                 session.bind_prefix_blocks(self._prompt_block_ids(prompt_pages))
                 owner.parent_prompt_pages = prompt_pages
 
-        rows = state.input_ids.numel()
+        graph = self._gr_decode_graph
+        input_ids, active_rows = state.input_ids, state.active_mask
         positions = session.positions(depth)
+        compact_width = None
+        invariant_down = None
+        if (
+            depth == 1
+            and graph is None
+            and not cache_enabled
+            and not self._gr_align_catalog_vocab_window
+            and isinstance(session, MLUGroupedParentKVSession)
+            and session.supports_compact_first_decode()
+        ):
+            execution = BeamBatchExecutionView.from_stage_metadata(stage)
+            if supports_compact_onerec_first_decode(execution):
+                input_width = execution.input_width
+                batch, width = state.batch_size, state.beam_width
+                needs_invariant_down = (batch, width) == (4, 256)
+                if needs_invariant_down:
+                    model = self.model_config.hf_config
+                    invariant_down = CompactFFNDownInvariant.create(
+                        batch * input_width, model.intermediate_size, model.hidden_size
+                    )
+                if not needs_invariant_down or invariant_down is not None:
+                    compact_width = input_width
+                    input_ids, positions, active_rows = (
+                        tensor.view(batch, width)[:, :input_width].reshape(-1)
+                        for tensor in (input_ids, positions, active_rows)
+                    )
+        rows = input_ids.numel()
         with (
             set_forward_context(
                 None,
@@ -675,8 +708,18 @@ class MLUGRModelRunner(MLUModelRunner):
             ),
             set_sp_forward_context(None, self.vllm_config, rows, clear_sp_context=True),
         ):
-            graph = self._gr_decode_graph
-            if graph is None:
+            if compact_width is not None:
+                assert isinstance(session, MLUGroupedParentKVSession)
+                with (
+                    session.decode(1, state.parent_ids, active_rows, input_width=compact_width),
+                    preserve_compact_rms_norm(rows, state.input_ids.numel()),
+                    invariant_down if invariant_down is not None else nullcontext(),
+                ):
+                    hidden = self.model(input_ids=input_ids, positions=positions)
+                if invariant_down is not None:
+                    self._gr_invariant_ffn_down_calls += invariant_down.calls
+                    self._gr_invariant_ffn_down_flag_updates += invariant_down.flag_updates
+            elif graph is None:
                 with session.decode(depth, state.parent_ids, state.active_mask):
                     hidden = self.model(input_ids=state.input_ids, positions=positions)
             else:
@@ -895,6 +938,8 @@ class MLUGRModelRunner(MLUModelRunner):
             "decode_forwards": self._gr_parent_kv_forwards,
             "model_rows": self._gr_parent_kv_rows,
             "inherited_parent_rows": self._gr_parent_kv_inherited_rows,
+            "invariant_ffn_down_calls": self._gr_invariant_ffn_down_calls,
+            "invariant_ffn_down_flag_updates": self._gr_invariant_ffn_down_flag_updates,
         }
 
     def shutdown(self) -> None:

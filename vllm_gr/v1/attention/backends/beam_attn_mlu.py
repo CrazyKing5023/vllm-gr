@@ -122,6 +122,7 @@ class MLUGroupedParentKVDecodeContext:
     max_prompt_length: int
     depth: int
     split_prefix: MLUSplitPromptPrefix | None = None
+    suffix_width: int | None = None
 
 
 @dataclass(frozen=True)
@@ -1397,6 +1398,7 @@ class MLUBeamAttentionImpl(TMOFlashAttentionImpl):
                 self.scale,
                 depth,
                 beam_width=decode.width,
+                suffix_width=decode.suffix_width,
             )
             return output
         suffix_k[:, depth - 1].copy_(key)

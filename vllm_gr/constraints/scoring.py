@@ -82,6 +82,7 @@ def score_unscaled_selected_tokens(
     valid_mask: torch.Tensor,
     *,
     vocab_offset: int = 0,
+    log_denominators: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Score admitted IDs at temperature zero or one and report poisoned rows."""
     local_ids = token_ids.long()
@@ -90,7 +91,8 @@ def score_unscaled_selected_tokens(
         valid_mask = valid_mask & (local_ids >= 0) & (local_ids < logits.shape[1])
         local_ids = local_ids.clamp(0, logits.shape[1] - 1)
     selected_scores = logits.gather(1, local_ids).float()
-    log_denominators = logits.float().logsumexp(dim=1, keepdim=True)
+    if log_denominators is None:
+        log_denominators = logits.float().logsumexp(dim=1, keepdim=True)
     invalid_rows = (log_denominators.isnan() | log_denominators.eq(float("inf"))).flatten()
     logprobs = _subtract_log_denominators(selected_scores, log_denominators)
     return logprobs.masked_fill_(~valid_mask, INVALID_LOGIT), invalid_rows

@@ -43,6 +43,42 @@ class TestMLUBeamAttention(unittest.TestCase):
         if not torch.mlu.is_available():
             raise unittest.SkipTest("no MLU device is visible")
 
+    def test_compact_onerec_first_decode_requires_a_validated_geometry(self) -> None:
+        from vllm_gr.v1.beam.execution_batch import BeamBatchExecutionView
+        from vllm_gr.v1.worker.mlu.parent_kv import supports_compact_onerec_first_decode
+
+        cases = (
+            (1, 512, (256, 512, 512), 1, True),
+            (4, 512, (256, 512, 512), 1, True),
+            (8, 512, (256, 512, 512), 1, True),
+            (4, 256, (128, 256, 256), 1, True),
+            (8, 256, (128, 256, 256), 1, True),
+            (1, 256, (128, 256, 256), 1, False),
+            (2, 512, (256, 512, 512), 1, False),
+            (4, 64, (32, 64, 64), 1, False),
+            (4, 128, (64, 128, 128), 1, False),
+            (4, 512, (256, 256, 512), 1, False),
+            (4, 512, (256, 512, 256), 1, False),
+            (4, 512, None, 1, False),
+            (4, 512, (256, 512, 512), 2, False),
+        )
+        for batch, width, schedule, stage, expected in cases:
+            with self.subTest(batch=batch, width=width, schedule=schedule, stage=stage):
+                execution = BeamBatchExecutionView(
+                    session_id="compact",
+                    dispatch_id=stage,
+                    stage_index=stage,
+                    kind="decode",
+                    decode_step=stage - 1,
+                    owner_generation=0,
+                    request_ids=tuple(str(i) for i in range(batch)),
+                    num_prompt_tokens_by_request=(1024,) * batch,
+                    beam_width=width,
+                    produces_output=True,
+                    dynamic_beam_widths=schedule,
+                )
+                self.assertEqual(supports_compact_onerec_first_decode(execution), expected)
+
     @torch.inference_mode()
     def test_decode_and_reorder_keep_shared_prefix_intact(self) -> None:
         for prompt_length in (15, 16, 19):
@@ -385,7 +421,10 @@ class TestMLUBeamAttention(unittest.TestCase):
             MLUBeamAttentionImpl,
             _supports_mlu_short_suffix,
         )
-        from vllm_gr.v1.worker.mlu.parent_kv import MLUGroupedParentKVSession, MLUParentKVPool
+        from vllm_gr.v1.worker.mlu.parent_kv import (
+            MLUGroupedParentKVSession,
+            MLUParentKVPool,
+        )
 
         if not _supports_mlu_short_suffix(_HEAD_SIZE):
             self.skipTest("requires MLU Triton")

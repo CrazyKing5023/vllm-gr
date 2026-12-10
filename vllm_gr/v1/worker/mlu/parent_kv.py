@@ -19,8 +19,8 @@ from vllm_gr.config.models import (
 )
 from vllm_gr.v1.attention.backends.beam_attn_mlu import (
     MLUGroupedParentKVDecodeContext,
-    MLUSplitPromptPrefix,
     MLUParentKVDecodeContext,
+    MLUSplitPromptPrefix,
     _activate_decode,
     _native_prefix_caches,
     _supports_mlu_short_suffix,
@@ -37,6 +37,7 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheSpec
 
     from vllm_gr.config import GRConfig
+    from vllm_gr.v1.beam.execution_batch import BeamBatchExecutionView
 
 _SUPPORTED_BATCHES = (1, 4, 8)
 GROUPED_ONLY_PARENT_KV_WIDTHS = (64, 256, 512)
@@ -59,6 +60,19 @@ def _join_block_ids(chunks: list[torch.Tensor]) -> torch.Tensor | None:
 
 def _supports_grouped_prompt_attention(width: int) -> bool:
     return width in _SUPPORTED_WIDTHS and callable(getattr(_mlu_ops, "flash_attention", None))
+
+
+def supports_compact_onerec_first_decode(execution: BeamBatchExecutionView) -> bool:
+    """Only compact BF16 geometries with exact-score and latency evidence."""
+    if execution.decode_step != 0:
+        return False
+    width = execution.beam_width
+    schedule = execution.dynamic_beam_widths
+    # Smaller GEMM or RMSNorm row counts can change BF16 results. W256/B1's
+    # reference-shape projections restore precision at a net latency cost.
+    return (width == 512 and schedule == (256, 512, 512) and execution.batch_size in (1, 4, 8)) or (
+        width == 256 and schedule == (128, 256, 256) and execution.batch_size in (4, 8)
+    )
 
 
 def supports_qwen3_parent_kv(gr: GRConfig, config: VllmConfig, device: torch.device) -> bool:
@@ -252,10 +266,20 @@ class MLUGroupedParentKVSession:
     def positions(self, depth: int) -> torch.Tensor:
         return self.prompt_positions + (depth - 1)
 
+    def supports_compact_first_decode(self) -> bool:
+        return self.split_prefix is None and _supports_mlu_short_suffix(self.suffix_kv.shape[-1])
+
     def decode(
-        self, depth: int, parent_ids: torch.Tensor, active_rows: torch.Tensor
+        self,
+        depth: int,
+        parent_ids: torch.Tensor,
+        active_rows: torch.Tensor,
+        *,
+        input_width: int | None = None,
     ) -> AbstractContextManager[None]:
-        return _activate_decode(self.decode_context(depth, parent_ids, active_rows))
+        return _activate_decode(
+            self.decode_context(depth, parent_ids, active_rows, input_width=input_width)
+        )
 
     def _reorder_unshared_kv(
         self, beam_index: torch.Tensor, active_rows: torch.Tensor
@@ -278,27 +302,46 @@ class MLUGroupedParentKVSession:
         return active_rows
 
     def decode_context(
-        self, depth: int, parent_ids: torch.Tensor, active_rows: torch.Tensor
+        self,
+        depth: int,
+        parent_ids: torch.Tensor,
+        active_rows: torch.Tensor,
+        *,
+        input_width: int | None = None,
     ) -> MLUGroupedParentKVDecodeContext:
         fused = _supports_mlu_short_suffix(self.suffix_kv.shape[-1])
-        if depth == _DECODE_STEPS:
+        width = self.width
+        query_offsets = self.query_offsets
+        prefix_query_offsets = self.prefix_query_offsets
+        if input_width is not None:
+            if (
+                depth != 1
+                or not fused
+                or self.split_prefix is not None
+                or not 0 < input_width < self.width
+                or active_rows.numel() != (self.prefix_tables.shape[0] * input_width)
+            ):
+                raise ValueError("Invalid MLU compact first-step Decode geometry")
+            width = input_width
+            query_offsets = query_offsets[: active_rows.numel() + 1]
+            prefix_query_offsets = query_offsets[::width].contiguous()
+        elif depth == _DECODE_STEPS:
             active_rows = self._reorder_unshared_kv(parent_ids, active_rows)
         return MLUGroupedParentKVDecodeContext(
             native_kv=self.native_kv,
             layer_indices=self.layer_indices,
             suffix_kv=self.suffix_kv,
             prefix_tables=self.prefix_tables,
-            prefix_query_offsets=self.prefix_query_offsets,
+            prefix_query_offsets=prefix_query_offsets,
             prefix_kv_offsets=self.prefix_kv_offsets,
-            query_offsets=self.query_offsets,
-            suffix_kv_offsets=(
-                self.query_offsets if fused or depth == 1 else self.query_offsets * depth
-            ),
+            query_offsets=query_offsets,
+            suffix_kv_offsets=(query_offsets if fused or depth == 1 else query_offsets * depth),
             active_rows=active_rows,
-            width=self.width,
+            width=width,
             max_prompt_length=self.max_prompt_length,
             depth=depth,
             split_prefix=self.split_prefix,
+            suffix_width=self.width if input_width is not None else None,
         )
 
 

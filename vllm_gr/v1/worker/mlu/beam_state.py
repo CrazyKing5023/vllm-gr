@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from importlib.util import find_spec
 from typing import TYPE_CHECKING
 
 import torch
@@ -13,12 +14,19 @@ from vllm_gr.config.models import CONSTRAINT_TABLE_MAX_DECODE_STEPS
 from vllm_gr.constraints.backend import ConstraintBackend, ConstraintMetadata
 from vllm_gr.constraints.mlu_backend import MLUConstraintBackend
 from vllm_gr.ops.unconstrained_topk import select_unconstrained_candidates
-from vllm_gr.v1.beam.batch_contracts import BeamBatchFailure, BeamOutputOptions, BeamOutputSequence
+from vllm_gr.v1.beam.batch_contracts import (
+    BeamBatchFailure,
+    BeamOutputOptions,
+    BeamOutputSequence,
+)
 
 from .streaming_head import CompactBeamScores
 
 if TYPE_CHECKING:
     from vllm_gr.v1.beam.execution_batch import BeamBatchExecutionView
+
+
+_TRITON_AVAILABLE = find_spec("triton") is not None
 
 
 class MLUBeamState:
@@ -131,7 +139,24 @@ class MLUBeamState:
         failure = self._batch_failure(counts, item_index)
         if failure is not None:
             return failure
-        self._select(tokens, scores, viable, output_width, candidate_width)
+        use_parent_order = (
+            execution is not None
+            and self._step == 1
+            and output_width == self.beam_width
+            and isinstance(logits, torch.Tensor)
+            and isinstance(backend, MLUConstraintBackend)
+            and candidate_width < execution.candidate_top_k
+            and scores.shape[1] * candidate_width == output_width
+            and all(count == output_width for count in counts)
+        )
+        self._select(
+            tokens,
+            scores,
+            viable,
+            output_width,
+            candidate_width,
+            use_parent_order=use_parent_order,
+        )
         self._step += 1
         self._active_counts = counts
         return None
@@ -283,9 +308,21 @@ class MLUBeamState:
                     candidates, invalid_rows = compact
                     candidate_width = 1
                 elif logits.device.type == "mlu" and isinstance(backend, MLUConstraintBackend):
-                    candidates, invalid_rows = backend.select_admitted_with_invalid_rows(
-                        logits, metadata, unscaled=self._unscaled_temperature
-                    )
+                    if step == 1:
+                        # The retained rectangular bucket must still have enough
+                        # slots for the required output, even when some are masked.
+                        min_candidates = (output_width + input_width - 1) // input_width
+                        candidates, invalid_rows = backend.select_compact_decode_admitted(
+                            logits,
+                            metadata,
+                            min_candidates_per_parent=min_candidates,
+                            unscaled=self._unscaled_temperature,
+                        )
+                        candidate_width = candidates.token_ids.shape[1]
+                    else:
+                        candidates, invalid_rows = backend.select_admitted_with_invalid_rows(
+                            logits, metadata, unscaled=self._unscaled_temperature
+                        )
                 else:
                     select = backend.select
                     if metadata.trie_ids is not None:
@@ -294,6 +331,38 @@ class MLUBeamState:
                     candidates = select(logits, metadata)
                     # Inspect the full window even for a beam with zero legal tokens.
                     invalid_rows = (logits.isnan() | logits.eq(float("inf"))).any(dim=1)
+
+        if (
+            _TRITON_AVAILABLE
+            and step > 0
+            and isinstance(logits, torch.Tensor)
+            and logits.device.type == "mlu"
+            and isinstance(backend, MLUConstraintBackend)
+            and self._unscaled_temperature
+            and candidate_width in (1, 2)
+        ):
+            from vllm_gr.ops.mlu.beam_sampling import accumulate_compact_scores
+
+            compact = accumulate_compact_scores(
+                self._scores,
+                self.active_mask,
+                candidates.logprobs,
+                candidates.valid_mask,
+                invalid_rows,
+                batch,
+                input_width,
+                output_width,
+            )
+            if compact is not None:
+                scores, viable, status = compact
+                return (
+                    candidates.token_ids.view(batch, -1),
+                    scores,
+                    viable,
+                    status,
+                    output_width,
+                    candidate_width,
+                )
 
         active = self.active_mask.view(batch, width)[:, :input_width]
         candidate_shape = (batch, input_width, candidate_width)
@@ -343,6 +412,27 @@ class MLUBeamState:
         options: BeamOutputOptions,
     ) -> torch.Tensor:
         ranked_scores, order = self._rank(scores, viable, limit)
+        if (
+            _TRITON_AVAILABLE
+            and token_ids.device.type == "mlu"
+            and candidate_width == 1
+            and self._step == 2
+            and self._steps == 3
+        ):
+            from vllm_gr.ops.mlu.beam_sampling import pack_single_child_terminal
+
+            packed = pack_single_child_terminal(
+                token_ids,
+                ranked_scores,
+                order,
+                status,
+                self._prefixes,
+                self._parent_history,
+                with_history=options.include_parent_beam_indices,
+                with_scores=options.include_cumulative_logprob,
+            )
+            if packed is not None:
+                return packed
         parents = order // candidate_width
         source = parents if self._row_offsets is None else parents + self._row_offsets
         source = source.flatten()
@@ -392,26 +482,37 @@ class MLUBeamState:
         viable: torch.Tensor,
         output_width: int,
         candidate_width: int,
+        *,
+        use_parent_order: bool = False,
     ) -> None:
-        scores, order = self._rank(scores, viable, output_width)
-        viable = viable.flatten(1)
-        if self._step < self._steps - 1:
-            ranked_parents = order // candidate_width
-            group_key = ranked_parents.float().masked_fill(
-                ~viable.gather(1, order), self.beam_width
-            )
-            order = order.gather(1, group_key.argsort(dim=1, stable=True))
+        if use_parent_order:
+            # Every candidate is viable and already ordered by parent.
+            parents = torch.arange(output_width, device=scores.device) // candidate_width
+            parents = parents.expand(self.batch_size, -1).reshape(-1)
+            tokens = token_ids.flatten()
+            selected_scores = scores.flatten()
+            active = None
+        else:
+            scores, order = self._rank(scores, viable, output_width)
+            viable = viable.flatten(1)
+            if self._step < self._steps - 1:
+                ranked_parents = order // candidate_width
+                group_key = ranked_parents.float().masked_fill(
+                    ~viable.gather(1, order), self.beam_width
+                )
+                order = order.gather(1, group_key.argsort(dim=1, stable=True))
+            active = viable.gather(1, order)
+            if output_width < self.beam_width:
+                padding = (0, self.beam_width - output_width)
+                order = torch.nn.functional.pad(order, padding)
+                active = torch.nn.functional.pad(active, padding, value=False)
+            active = active.flatten()
+            parents = (order // candidate_width).flatten().masked_fill(~active, 0)
+            tokens = token_ids.gather(1, order).flatten().masked_fill(~active, 0)
+            selected_scores = scores.gather(1, order).flatten()
+            if output_width < self.beam_width:
+                selected_scores.masked_fill_(~active, float("-inf"))
 
-        active = viable.gather(1, order)
-        if output_width < self.beam_width:
-            # A later stage can re-expand. The unused capacity must not parent
-            # a candidate or retain valid scores after a narrower selection.
-            padding = (0, self.beam_width - output_width)
-            order = torch.nn.functional.pad(order, padding)
-            active = torch.nn.functional.pad(active, padding, value=False)
-        active = active.flatten()
-        parents = (order // candidate_width).flatten().masked_fill(~active, 0)
-        tokens = token_ids.gather(1, order).flatten().masked_fill(~active, 0)
         source = parents
         if self._row_offsets is not None:
             source = (parents.view(self.batch_size, self.beam_width) + self._row_offsets).flatten()
@@ -420,13 +521,15 @@ class MLUBeamState:
         history = self._parent_history.index_select(0, source)
         history[:, self._step] = parents
 
-        selected_scores = scores.gather(1, order).flatten()
-        if output_width < self.beam_width:
-            selected_scores.masked_fill_(~active, float("-inf"))
-        self._prefixes.copy_(prefixes.masked_fill(~active[:, None], 0))
-        self._parent_history.copy_(history.masked_fill(~active[:, None], 0))
+        if active is None:
+            self.active_mask.fill_(True)
+        else:
+            prefixes.masked_fill_(~active[:, None], 0)
+            history.masked_fill_(~active[:, None], 0)
+            self.active_mask.copy_(active)
+        self._prefixes.copy_(prefixes)
+        self._parent_history.copy_(history)
         self._scores.copy_(selected_scores)
-        self.active_mask.copy_(active)
         self.input_ids.copy_(tokens)
         self.parent_ids.copy_(parents)
 

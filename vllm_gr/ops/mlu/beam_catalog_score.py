@@ -54,18 +54,62 @@ def _partial_catalog_stats(
         # Track original NaN/+Inf separately from overflow during scaling.
         # A poisoned original row is an error even if it has no legal tokens.
         raw_poison = _poisoned(logits)
-        if TEMPERATURES != 0:
+        if TEMPERATURES == 0:
+            scaled_poison = raw_poison
+        else:
             divisor = _temperature_divisor(Temperatures, row, True, TEMPERATURES)
             logits = tl.div_rn(logits, divisor)
-        scaled_poison = _poisoned(logits) | raw_poison
-        poison_code = tl.maximum(raw_poison.to(tl.int32) * 2, scaled_poison.to(tl.int32))
+            scaled_poison = _poisoned(logits) | raw_poison
         clean = tl.where(scaled_poison, -float("inf"), logits)
         peak = tl.max(clean, axis=0)
         safe_peak = tl.where(peak == -float("inf"), 0.0, peak)
         mass = tl.sum(tl.exp(clean - safe_peak), axis=0)
         tl.store(Stats + task, peak)
         tl.store(Stats + ROWS * TILES + task, mass)
-        tl.store(Stats + 2 * ROWS * TILES + task, tl.max(poison_code, axis=0))
+        if TEMPERATURES == 0:
+            poison = tl.max(raw_poison.to(tl.int32), axis=0) * 2
+        else:
+            poison_code = tl.maximum(raw_poison.to(tl.int32) * 2, scaled_poison.to(tl.int32))
+            poison = tl.max(poison_code, axis=0)
+        tl.store(Stats + 2 * ROWS * TILES + task, poison)
+
+
+@triton.jit
+def _max_with_nan(lhs, rhs):
+    return tl.maximum(lhs, rhs, propagate_nan=tl.PropagateNan.ALL)
+
+
+@triton.jit
+def _partial_unit_bf16_stats(
+    Logits,
+    Stats,
+    ROWS: tl.constexpr,
+    VOCAB: tl.constexpr,
+    ROW_STRIDE: tl.constexpr,
+    TILES: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    offsets = tl.arange(0, TILE)
+    for task in range(tl.program_id(0), ROWS * TILES, tl.num_programs(0)):
+        row, tile = task // TILES, task % TILES
+        token = tile * TILE + offsets
+        logits = tl.load(Logits + row * ROW_STRIDE + token, token < VOCAB, other=-float("inf")).to(
+            tl.float32
+        )
+        # A NaN-propagating max detects NaN and +Inf on the common path.
+        # Sanitize only the affected tiles with the original FP32 operations.
+        peak = tl.reduce(logits, 0, _max_with_nan)
+        poison = _poisoned(peak)
+        if poison:
+            clean = tl.where(_poisoned(logits), -float("inf"), logits)
+            peak = tl.max(clean, axis=0)
+        else:
+            clean = logits
+        safe_peak = tl.where(peak == -float("inf"), 0.0, peak)
+        mass = tl.sum(tl.exp(clean - safe_peak), axis=0)
+        tl.store(Stats + task, peak)
+        tl.store(Stats + ROWS * TILES + task, mass)
+        tl.store(Stats + 2 * ROWS * TILES + task, poison.to(tl.int32) * 2)
 
 
 @triton.jit
@@ -120,7 +164,9 @@ def _finish_catalog_scores(
         in_output = valid_row[:, None] & (slot[None, :] < TOP_K)
         token = tl.load(Tokens + candidate, in_output, other=0) - VOCAB_OFFSET
         valid = tl.load(Valid + candidate, in_output, other=False) & (token >= 0) & (token < VOCAB)
-        selected = tl.load(Logits + row[:, None] * ROW_STRIDE + token, valid, other=0).to(tl.float32)
+        selected = tl.load(Logits + row[:, None] * ROW_STRIDE + token, valid, other=0).to(
+            tl.float32
+        )
         if TEMPERATURES != 0:
             divisor = _temperature_divisor(Temperatures, row, valid_row, TEMPERATURES)
             selected = tl.div_rn(selected, divisor[:, None] if TEMPERATURES != 1 else divisor)
@@ -191,19 +237,33 @@ def score_selected_tokens_mlu(
     stats = torch.empty((3, rows, tiles), device=logits.device, dtype=torch.float32)
     logprobs = torch.empty_like(token_ids, dtype=torch.float32)
     invalid_rows = torch.empty(rows, device=logits.device, dtype=torch.bool)
-    _partial_catalog_stats[(min(rows * tiles, _MAX_PARTIAL_PROGRAMS),)](
-        logits,
-        temperature_ptr,
-        stats,
-        rows,
-        vocab,
-        row_stride,
-        tiles,
-        _VOCAB_TILE,
-        temperature_count,
-        num_warps=1,
-        num_stages=1,
-    )
+    partial_grid = (min(rows * tiles, _MAX_PARTIAL_PROGRAMS),)
+    if top_k == 1 and temperature_count == 0 and logits.dtype == torch.bfloat16:
+        _partial_unit_bf16_stats[partial_grid](
+            logits,
+            stats,
+            rows,
+            vocab,
+            row_stride,
+            tiles,
+            _VOCAB_TILE,
+            num_warps=1,
+            num_stages=1,
+        )
+    else:
+        _partial_catalog_stats[partial_grid](
+            logits,
+            temperature_ptr,
+            stats,
+            rows,
+            vocab,
+            row_stride,
+            tiles,
+            _VOCAB_TILE,
+            temperature_count,
+            num_warps=1,
+            num_stages=1,
+        )
     _finish_catalog_scores[(triton.cdiv(rows, _MERGE_ROWS),)](
         logits,
         token_ids,
