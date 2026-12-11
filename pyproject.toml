@@ -156,5 +156,7 @@ cann = "cann"
 fx_arange = "fx_arange"
 
 [tool.typos.default.extend-words]
+# Vendor prefix in the Torch-MLU distribution alias.
+byted = "byted"
 cann = "cann"
 nd = "nd"
