@@ -128,10 +128,12 @@ and the portable admission checks used by frontends and EngineCore.
 [platforms/ascend/admission.py](../../../vllm_gr/platforms/ascend/admission.py)
 owns Ascend-specific request validation and local KV geometry checks.
 
-The CUDA and Ascend workers use the native 0.34 `_make_model_runner()` factory
-after device initialization. CUDA constructs `CudaGRModelRunnerV2` for GR, and an
-explicitly resolved native `use_v2_model_runner` value of False fails Worker
-construction. Ascend calls the vendor factory, then binds the GR Beam
+Both workers use the native 0.34 `_make_model_runner()` factory after device
+initialization. CUDA constructs `CudaGRModelRunnerV2` for GR. vLLM 0.34.0
+removed Model Runner V1, so the Worker does not select a runner. The retired
+`VLLM_USE_V2_MODEL_RUNNER` variable fails native environment validation with
+any value other than `1`, and `1` only logs a warning that it is redundant.
+Ascend calls the vendor factory, then binds the GR Beam
 execution methods on the resulting runner instance when the configuration
 enables Beam. Native device initialization and workspace allocation remain
 with each platform worker.

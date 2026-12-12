@@ -145,6 +145,10 @@ class MLUGRPlatform(GRPlatform, MLUPlatform):
             raise GRDeviceRequestError(
                 "MLU GR requires one prompt, Trie 0 and three stages with W=K=4"
             )
+        sampling_params = request.items[0].request.sampling_params
+        grammar = sampling_params.structured_outputs if sampling_params is not None else None
+        if grammar is not None and not grammar.all_constraints_none():
+            raise GRDeviceRequestError("MLU GR Beam does not support native structured outputs")
 
     def create_constraint_backend(self, table, *, device, dtype, max_rows, max_top_k):
         from vllm_gr.constraints.mlu_backend import MLUConstraintBackend

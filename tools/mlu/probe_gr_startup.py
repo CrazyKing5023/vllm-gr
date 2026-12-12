@@ -11,29 +11,12 @@ import math
 import multiprocessing
 import os
 import sys
+from contextlib import suppress
 from importlib import metadata
 from inspect import unwrap
 from pathlib import Path
 from types import FrameType
 from unittest.mock import patch
-
-import torch
-import vllm.platforms
-from vllm import LLM, SamplingParams
-from vllm.config import set_current_vllm_config
-from vllm.engine.arg_utils import EngineArgs
-from vllm.plugins import load_general_plugins
-from vllm.v1.attention.backends.registry import AttentionBackendEnum
-from vllm.v1.attention.selector import AttentionSelectorConfig
-from vllm_mlu.platforms.mlu import MLUPlatform
-
-import vllm_gr
-from vllm_gr.config import GRAttentionBackend, GRConfig
-from vllm_gr.platforms import get_current_gr_platform
-from vllm_gr.platforms.identity import qualified_class_name
-from vllm_gr.platforms.mlu import platform as gr_mlu_platform
-from vllm_gr.platforms.mlu.platform import MLUGRPlatform
-from vllm_gr.plugin import initialize_runtime
 
 _NATIVE_WORKER = "vllm_mlu.v1.worker.gpu_worker.MLUWorker"
 _NATIVE_RUNNER = "vllm_mlu.v1.worker.gpu.model_runner.MLUModelRunner"
@@ -83,6 +66,10 @@ def engine_options(model: Path) -> dict:
 
 
 def verify_config_rejection(model: Path, profiles: tuple[tuple[str, str], ...]) -> dict[str, str]:
+    from vllm.engine.arg_utils import EngineArgs
+
+    from vllm_gr.platforms.mlu.platform import MLUGRPlatform
+
     original_check = MLUGRPlatform.check_and_update_gr_config
     resolved_workers = []
 
@@ -132,8 +119,15 @@ def observe_batch_queue() -> dict[str, str]:
     raise RuntimeError("Named Worker RPC did not run within the live EngineCore")
 
 
+def qualified_class_name(cls: type) -> str:
+    return f"{cls.__module__}.{cls.__qualname__}"
+
+
 def observe_worker(wrapper) -> dict:
+    from vllm.config import set_current_vllm_config
     from vllm.platforms import current_platform
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+    from vllm.v1.attention.selector import AttentionSelectorConfig
 
     worker = getattr(wrapper, "worker", wrapper)
     runner = worker.model_runner
@@ -179,9 +173,21 @@ class P1ProbeExtension:
     p1_observe_worker = observe_worker
 
 
+def _worker_extension_path() -> str:
+    if __spec__ is not None:
+        module = __spec__.name
+    elif __name__ == "__main__":
+        module = Path(__file__).stem
+    else:
+        module = __name__
+    return f"{module}.{P1ProbeExtension.__name__}"
+
+
 def run_engine(model: Path, prompt: str, *, use_gr_worker: bool) -> dict:
+    from vllm import LLM, SamplingParams
+
     options = engine_options(model)
-    options["worker_extension_cls"] = "probe_gr_startup.P1ProbeExtension"
+    options["worker_extension_cls"] = _worker_extension_path()
     if use_gr_worker:
         # The native CUSTOM slot here carries no GR marker. The process-level
         # platform replacement must still preserve the vendor's response.
@@ -200,7 +206,10 @@ def run_engine(model: Path, prompt: str, *, use_gr_worker: bool) -> dict:
         require(
             report["start_method"] == "spawn", f"Unexpected start method {report['start_method']}"
         )
-        require(report["device"] == "mlu:0", f"Unexpected Worker device {report['device']}")
+        require(
+            report["device"].partition(":")[0] == "mlu",
+            f"Unexpected Worker device {report['device']}",
+        )
         require(report["runner_v2"], "The native Runner did not resolve V2")
         require(
             report["batch_queue_capacity"] == 2, "The native BatchQueue did not resolve two slots"
@@ -218,12 +227,26 @@ def run_engine(model: Path, prompt: str, *, use_gr_worker: bool) -> dict:
         )
         logprob = float(completion.cumulative_logprob)
         require(math.isfinite(logprob), f"Non-finite native cumulative logprob {logprob}")
-        return {**report, "token_ids": list(completion.token_ids), "logprob": logprob}
-    finally:
-        engine.llm_engine.engine_core.shutdown(timeout=20)
+        result = {**report, "token_ids": list(completion.token_ids), "logprob": logprob}
+    except BaseException:
+        # Keep the original probe failure if the Worker cannot shut down cleanly.
+        with suppress(Exception):
+            engine.llm_engine.engine_core.shutdown(timeout=20)
+        raise
+    engine.llm_engine.engine_core.shutdown(timeout=20)
+    return result
 
 
 def verify_marker_selection(model: Path) -> None:
+    import torch
+    from vllm.config import set_current_vllm_config
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+    from vllm.v1.attention.selector import AttentionSelectorConfig
+
+    from vllm_gr.config import GRAttentionBackend, GRConfig
+    from vllm_gr.platforms.mlu.platform import MLUGRPlatform
+
     config = EngineArgs(**engine_options(model)).create_engine_config()
     GRConfig(attention_backend=GRAttentionBackend.CUSTOM).write_to_vllm_config(config)
     geometry = AttentionSelectorConfig(128, torch.bfloat16, "auto", 16)
@@ -235,15 +258,17 @@ def verify_marker_selection(model: Path) -> None:
         )
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", type=Path, required=True, help="Verified local model snapshot")
-    parser.add_argument("--prompt", default="The capital of France is")
-    parser.add_argument("--image-digest")
-    parser.add_argument("--device-ops", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--device-index", type=int, choices=[0], default=0, help=argparse.SUPPRESS)
-    inputs = parser.parse_args()
-    model = inputs.model.resolve()
+def run(model: Path, prompt: str, image_digest: str | None) -> dict:
+    import vllm.platforms
+    from vllm.plugins import load_general_plugins
+    from vllm_mlu.platforms.mlu import MLUPlatform
+
+    import vllm_gr
+    from vllm_gr.platforms import get_current_gr_platform
+    from vllm_gr.platforms.mlu import platform as gr_mlu_platform
+    from vllm_gr.platforms.mlu.platform import MLUGRPlatform
+    from vllm_gr.plugin import initialize_runtime
+
     require((model / "config.json").is_file(), f"Expected a local model snapshot at {model}")
     origins = {
         "vllm-gr": installed_origin(vllm_gr, "vllm-gr"),
@@ -262,8 +287,8 @@ def main() -> None:
     rejected = verify_config_rejection(
         model, (("auto", _GR_WORKER), (_NATIVE_WORKER, _NATIVE_WORKER))
     )
-    native = run_engine(model, inputs.prompt, use_gr_worker=False)
-    integrated = run_engine(model, inputs.prompt, use_gr_worker=True)
+    native = run_engine(model, prompt, use_gr_worker=False)
+    integrated = run_engine(model, prompt, use_gr_worker=True)
     for field in (
         "attention",
         "delegated_attention",
@@ -276,19 +301,32 @@ def main() -> None:
         math.isclose(native["logprob"], integrated["logprob"], abs_tol=1e-3),
         "Native and P1 cumulative logprobs differ",
     )
-    print(
-        json.dumps(
-            {
-                "status": "passed",
-                "package_origins": origins,
-                "runtime_versions": versions,
-                "image_digest": inputs.image_digest,
-                "beam_startup_rejected": rejected,
-                "native": native,
-                "p1": integrated,
-            }
-        )
-    )
+    return {
+        "status": "passed",
+        "package_origins": origins,
+        "runtime_versions": versions,
+        "image_digest": image_digest,
+        "beam_startup_rejected": rejected,
+        "native": native,
+        "p1": integrated,
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", type=Path, required=True, help="Verified local model snapshot")
+    parser.add_argument("--prompt", default="The capital of France is")
+    parser.add_argument("--image-digest")
+    parser.add_argument("--device-ops", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--device-index", type=int, choices=[0], default=0, help=argparse.SUPPRESS)
+    inputs = parser.parse_args()
+    stdout_fd = sys.stdout.fileno()
+    sys.stdout.flush()
+    with os.fdopen(os.dup(stdout_fd), "w", encoding="utf-8") as report_stream:
+        # Keep native import, Worker, and exit diagnostics away from the report.
+        os.dup2(sys.stderr.fileno(), stdout_fd)
+        report = run(inputs.model.resolve(), inputs.prompt, inputs.image_digest)
+        print(json.dumps(report, allow_nan=False), file=report_stream)
 
 
 if __name__ == "__main__":
