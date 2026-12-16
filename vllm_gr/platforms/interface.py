@@ -46,6 +46,7 @@ class GRPlatform(Platform):
     vendor_distribution: str | None = None
     beam_attention_backend_cls: str | None = None
     canonical_constraint_backend = "platform"
+    enable_sliced_logits_patch = True
     default_use_v2_model_runner: bool | None = None
     default_worker_decision = False
     requires_beam_only = False
@@ -80,6 +81,15 @@ class GRPlatform(Platform):
 
     def prepare_gr_engine(self) -> int:
         return 0
+
+    def prepare_gr_engine_child(self) -> None:
+        """Prepare native hooks before the spawned EngineCore captures its delegate."""
+
+    def release_frontend_accelerator_memory(self, *, in_process: bool) -> None:
+        """Release idle frontend allocator cache after native shutdown and GC."""
+        from vllm_gr.utils.accelerator import release_accelerator_memory
+
+        release_accelerator_memory()
 
     def check_and_update_gr_config(self, config: VllmConfig) -> None:
         """Validate platform-specific settings after native configuration."""

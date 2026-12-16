@@ -117,7 +117,7 @@ Install the shared requirements, then vLLM-GR without dependencies.
 CUDA wheel.
 
 ```bash
-pip install -r requirements/common.txt -c constraints.txt
+pip install -r requirements/common.txt -c constraints.txt 'pandas>=3.0.0'
 VLLM_GR_TARGET_DEVICE=cuda pip install --no-deps --no-build-isolation -e .
 ```
 

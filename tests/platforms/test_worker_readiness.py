@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """Check actual loaded workers before EngineCore accepts GR requests."""
 
+from collections import deque
 from copy import deepcopy
 from types import SimpleNamespace
 from typing import Any
@@ -212,11 +213,65 @@ def test_uninitialized_or_modified_worker_cannot_report_ready() -> None:
 def test_failed_engine_gate_shuts_down_executor() -> None:
     value = config()
     executor = SimpleNamespace(collective_rpc=Mock(return_value=[]), shutdown=Mock())
-    engine = SimpleNamespace(vllm_config=value, model_executor=executor)
+    engine = SimpleNamespace(
+        vllm_config=value, model_executor=executor, batch_queue=deque(maxlen=2), batch_queue_size=2
+    )
     with pytest.raises(RuntimeError, match="worker reports"):
         readiness.verify_engine_backend_readiness(engine)
     executor.shutdown.assert_called_once_with()
     assert not hasattr(engine, "_gr_validate_platform_request")
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("batch_queue", "size", "error"),
+    [
+        pytest.param(deque(), 2, None, id="unbounded"),
+        pytest.param(None, 2, "at least two slots", id="missing"),
+        pytest.param(deque(maxlen=0), 2, "capacity 0", id="zero-capacity"),
+        pytest.param(deque(maxlen=1), 2, "capacity 1", id="single-slot"),
+        pytest.param(deque(maxlen=2), 1, "at least two slots", id="configured-single-slot"),
+        pytest.param(deque(maxlen=2), 2, None, id="two-slots"),
+        pytest.param(deque(maxlen=3), 2, None, id="spare-capacity"),
+        pytest.param(deque(maxlen=2), 3, "capacity 2", id="would-drop-results"),
+    ],
+)
+def test_live_batch_queue_gate_precedes_worker_rpc(
+    monkeypatch: pytest.MonkeyPatch, batch_queue: deque[Any] | None, size: int, error: str | None
+) -> None:
+    from vllm_gr.v1.beam import admission
+
+    validate_workers = Mock()
+    monkeypatch.setattr(readiness, "validate_worker_readiness", validate_workers)
+    monkeypatch.setattr(admission, "engine_request_validator", Mock())
+    executor = SimpleNamespace(collective_rpc=Mock(), shutdown=Mock())
+    engine = SimpleNamespace(
+        vllm_config=config(),
+        model_executor=executor,
+        batch_queue=batch_queue,
+        batch_queue_size=size,
+    )
+    if error is None:
+        readiness.verify_engine_backend_readiness(engine)
+        executor.collective_rpc.assert_called_once_with(readiness.worker_backend_readiness)
+        validate_workers.assert_called_once()
+        executor.shutdown.assert_not_called()
+    else:
+        with pytest.raises(RuntimeError, match=error):
+            readiness.verify_engine_backend_readiness(engine)
+        executor.collective_rpc.assert_not_called()
+        validate_workers.assert_not_called()
+        executor.shutdown.assert_called_once_with()
+
+
+def test_plain_engine_does_not_validate_batch_queue_or_workers() -> None:
+    executor = SimpleNamespace(collective_rpc=Mock(), shutdown=Mock())
+    engine = SimpleNamespace(
+        vllm_config=SimpleNamespace(additional_config={}),
+        model_executor=executor,
+    )
+    readiness.verify_engine_backend_readiness(engine)
+    executor.collective_rpc.assert_not_called()
+    executor.shutdown.assert_not_called()
 
 
 @pytest.mark.parametrize("fails", [False, True])  # type: ignore[misc]

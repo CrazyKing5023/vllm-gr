@@ -2,7 +2,8 @@
 
 `vllm check-env --gr` runs the selected GR platform's environment check and
 reports the runtime versions and platform. The built-in Ascend integration also
-checks the active NPU runtime and required xLLM operators.
+checks the active NPU runtime and required xLLM operators. The built-in MLU
+integration checks the installed Cambricon package versions.
 
 ## Usage
 
@@ -25,6 +26,12 @@ availability, HCCL support, the active Triton-Ascend backend and all six
 required xLLM Python bindings.
 See [Ascend installation](../getting_started/installation/npu.md) for the
 Triton-Ascend overlay and the device tests that exercise the operators.
+
+The built-in MLU environment check reads installed package metadata for the
+pinned Cambricon packages, including vLLM, vLLM-MLU, PyTorch, Torch-MLU,
+Torch-MLU Ops and Triton. Use the [MLU runtime versions](../getting_started/installation.md#mlu-runtime)
+to prepare the environment. Run the [MLU device tests](../contributing/ci/local_runner.md#cambricon-mlu-checks)
+to verify that the operators load and execute.
 
 ## Output and exit status
 

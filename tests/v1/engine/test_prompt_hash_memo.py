@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """GR prompt hash reuse preserves the native vLLM hashing contract."""
 
+from collections import deque
 from copy import copy
 from types import SimpleNamespace
 from typing import Any, cast
@@ -49,7 +50,7 @@ class _Core:
             return hashes
 
         self.request_block_hasher = hash_request
-        self.batch_queue: list[Any] = []
+        self.batch_queue: deque[Any] = deque(maxlen=2)
         self.batch_queue_size = 2
         self.added: list[Any] = []
         self._gr_prompt_hash_memo: _PromptHashMemo | None = None

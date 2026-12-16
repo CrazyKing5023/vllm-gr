@@ -113,7 +113,8 @@ skip the download command and run the `--verify-only` check before conversion.
 The tools require the repository's Python dependencies, including `pandas`,
 `pyarrow` for parquet input, `regex`, and `huggingface_hub`. If your runtime only
 exposes the source through `PYTHONPATH`, install the missing preparation
-dependencies from `requirements/common.txt` in your chosen environment first.
+dependencies from `requirements/common.txt` and the pandas constraint for your
+runtime: `pandas>=3.0.0` by default or `pandas==2.3.3` on MLU.
 
 ```bash
 export ONEREC_DATA="$PWD/data/onerec"

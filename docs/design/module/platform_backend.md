@@ -2,11 +2,13 @@
 
 vLLM owns the native hardware platform. GR discovers a separate
 `current_gr_platform`, following vLLM-Omni's combination of platform inheritance
-and independent discovery. GR Worker processes run with the selected platform
-as `vllm.platforms.current_platform`; the main and EngineCore processes keep the
-vendor platform. The selected platform supplies configuration and implementation
-choices; concrete Worker and ModelRunner subclasses own the engine's runtime
-resources.
+and independent discovery. Worker initialization installs the selected GR
+platform as the process-global `vllm.platforms.current_platform`. A frontend
+in a separate process retains the native platform. When the frontend,
+EngineCore and Worker share one process, they share the installed GR platform
+after Worker initialization. The selected platform supplies configuration and
+implementation choices; concrete Worker and ModelRunner subclasses own the
+engine's runtime resources.
 
 ## Discovery
 
@@ -40,7 +42,7 @@ process to another platform.
 
 | Allowed external matches | Built-in matches | Result |
 | --- | --- | --- |
-| One | Any | Select the external implementation, including on CUDA and Ascend. |
+| One | Any | Select the external implementation. |
 | More than one | Any | Fail with the matching plugin origins. |
 | None | One | Select the built-in implementation. |
 | None | More than one | Fail with an ambiguity. |
@@ -68,20 +70,26 @@ extension. Its other differences live in
 [`vllm_gr/platforms/rocm/`](../../../vllm_gr/platforms/rocm/). ModelRunner V2 is the
 only runner it supports.
 
+[MLUGRPlatform](../../../vllm_gr/platforms/mlu/platform.py) inherits
+`vllm_mlu.platforms.mlu.MLUPlatform`. Discovery checks the native device and
+platform class before loading the GR MLU platform.
+
 | Platform method | Responsibility |
 | --- | --- |
 | `get_gr_worker_cls()` | Return the Worker class path used for a GR engine. Explicit user Worker classes take precedence. |
 | `get_gr_scheduler_cls(native_scheduler_cls)` | Optionally select a [GR composition](../feature/async_scheduling.md#scheduler-selection) for a vendor scheduler. Standard async platforms need no override. |
 | `check_environment()` | Validate the supported runtime before engine creation. |
 | `prepare_gr_engine()` | Install necessary process compatibility hooks, such as Ascend spawn protection. |
+| `prepare_gr_engine_child()` | Prepare vendor startup in the spawned EngineCore before its native entrypoint is captured. The default does nothing. |
 | `check_and_update_gr_config(config)` | Validate and finalize GR device settings after native configuration. |
 | `get_attn_backend_cls(...)` | Native platform seam: answer the Beam backend path for this engine's GR CUSTOM attention, defer to the vendor platform otherwise. |
 | `get_beam_limits(config)` / `validate_gr_request(config, request)` | Advertise portable admission limits and enforce the platform's authoritative request policy. |
 | `create_constraint_backend(...)` | Construct a worker-owned canonical operator when `constraint_table.backend=platform`. |
 
 The canonical loader resolves `auto` through the active GR platform. CUDA
-selects `cuda`. Native Ascend selects `platform`, which delegates construction
-to `AscendGRPlatform.create_constraint_backend`.
+selects `cuda`. Native Ascend and MLU select `platform`, which delegates
+construction to `AscendGRPlatform.create_constraint_backend` or
+`MLUGRPlatform.create_constraint_backend`, respectively.
 
 ## Configuration and ownership
 
@@ -131,6 +139,31 @@ any value other than `1`, and `1` only logs a warning that it is redundant.
 [AscendWorker](../../../vllm_gr/platforms/npu/worker.py) initializes the NPU
 and constructs [AscendModelRunner](../../../vllm_gr/platforms/npu/model_runner.py).
 It owns the native KV budget and asks the runner to capture the serving graphs.
+
+<a id="mlu-beam-profile"></a>
+
+MLU selects [MLUGRModelRunner](../../../vllm_gr/v1/worker/mlu/model_runner.py)
+through the vendor ModelRunner V2 factory. The built-in Beam path in this
+integration is eager BF16, with one request, a single Trie, three generated
+tokens, and width four. Leave `gr.result_width` unset: this configuration
+returns up to four sequences and does not support a separate result width.
+Set `gr.worker_decision: true`, `gr.prefill_graph_enabled: false`, and
+`gr.head_slice: 0`. Leave `gr.npu_decode_execution` unset; Cascade and xllm
+are Ascend options, not MLU Beam execution modes. The MLU build uses the prepared
+[vendor runtime](../../getting_started/installation.md#mlu-runtime).
+
+[MLUGRAsyncScheduler](../../../vllm_gr/v1/core/sched/mlu_scheduler.py) composes
+the GR scheduler mixin with the vendor's asynchronous scheduler. GR selects
+this class per Beam engine. The composition preserves the vendor's
+`SchedulerWithProfiler.schedule` and asynchronous placeholder updates.
+Startup and admission require a native EngineCore batch queue with at least
+two configured slots. A bounded queue must be able to hold all configured
+slots. Restart the MLU engine to load a different Catalog.
+
+Offline shutdown still drops the engine and runs GC in `GRLLM`. The platform
+then handles idle allocator cache. A separate MLU EngineCore owns its cleanup.
+For an in-process EngineCore, the MLU platform releases any idle cache left
+in the initialized frontend allocator after GR drops its engine references.
 
 Loading a model initializes its canonical constraints and constructs each
 Attention Impl through its selected Backend. The runner validates the actual

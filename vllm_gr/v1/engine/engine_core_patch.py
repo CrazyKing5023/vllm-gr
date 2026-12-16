@@ -9,6 +9,7 @@ import time
 from functools import wraps
 from importlib import import_module
 from importlib.util import find_spec
+from inspect import unwrap
 
 from vllm.logger import init_logger
 
@@ -302,23 +303,22 @@ def apply_engine_core_child_patches() -> None:
 _run_engine_core_active = False
 
 
+def _has_gr_entrypoint(entrypoint: object) -> bool:
+    return (
+        callable(entrypoint)
+        and unwrap(entrypoint, stop=lambda entry: entry is run_engine_core) is run_engine_core
+    )
+
+
 def patch_engine_core_process_entrypoint() -> None:
     """Wrap the EngineCore process entrypoint for spawn-based runtimes."""
     from vllm.v1.engine.core import EngineCoreProc
 
-    # Save the original so the wrapper can delegate without recursion
-    # even if run_patch() is called again in a spawned child process.
+    # Keep a later plugin wrapped around GR and preserve the native delegate.
     current_run_engine_core = EngineCoreProc.run_engine_core
-    if current_run_engine_core is run_engine_core:
+    if _has_gr_entrypoint(current_run_engine_core):
         return
-    original_run_engine_core = getattr(
-        run_engine_core,
-        "_original_run_engine_core",
-        current_run_engine_core,
-    )
-    if original_run_engine_core is run_engine_core:
-        original_run_engine_core = current_run_engine_core
-    setattr(run_engine_core, "_original_run_engine_core", original_run_engine_core)
+    setattr(run_engine_core, "_original_run_engine_core", current_run_engine_core)
     EngineCoreProc.run_engine_core = run_engine_core
 
 
@@ -333,8 +333,8 @@ def run_engine_core(
     multiprocessing 'spawn' can pickle it by qualified name.
 
     In the spawned child process, all modules are freshly imported, so
-    EngineCoreProc.run_engine_core is the original unpatched version.
-    We apply our patches first, then delegate to the original.
+    platform preparation resolves the native entry point before GR installs
+    its EngineCore hooks and delegates to it.
     """
     global _run_engine_core_active
 
@@ -348,41 +348,38 @@ def run_engine_core(
 
     from vllm.v1.engine.core import EngineCoreProc
 
-    # Guard against recursion: if vllm_gr/init.py was auto-imported in
-    # the child process, run_patch() will have replaced
-    # EngineCoreProc.run_engine_core with *this* function again.
-    # Use the original saved by patch_engine_core_process_entrypoint() if
-    # available; otherwise fall back to the current class attribute
-    # (which is the unpatched original in a fresh child interpreter).
-    original_run = getattr(run_engine_core, "_original_run_engine_core", None)
+    from vllm_gr.platforms import get_current_gr_platform
 
-    # Validate the saved original
-    if original_run is not None and original_run is not run_engine_core:
-        # We have a saved original that isn't ourselves - validate it
-        if not callable(original_run):
-            raise RuntimeError(
-                f"run_engine_core._original_run_engine_core is not callable: "
-                f"type={type(original_run)}"
-            )
+    current_entry = EngineCoreProc.run_engine_core
+    wrapper_installed = _has_gr_entrypoint(current_entry)
+    if wrapper_installed:
+        original_run = getattr(run_engine_core, "_original_run_engine_core", None)
     else:
-        # No saved original (or it points to ourselves, which is invalid)
-        # Fall back to the current class attribute (should be the original in a fresh process)
-        if original_run is run_engine_core:
-            logger.warning(
-                "run_engine_core._original_run_engine_core points to itself. "
-                "This may indicate corrupted patch state from a previous run. "
-                "Falling back to EngineCoreProc.run_engine_core."
-            )
-        original_run = EngineCoreProc.run_engine_core
+        original_run = current_entry
+    if not callable(original_run) or _has_gr_entrypoint(original_run):
+        raise RuntimeError("EngineCore process entrypoint has no callable native delegate")
 
-    # Final validation: ensure we didn't end up with ourselves
-    if original_run is run_engine_core:
-        raise RuntimeError(
-            "run_engine_core recursion detected: EngineCoreProc.run_engine_core "
-            "points to this wrapper. This indicates that patching was applied "
-            "but the original was not saved, or the child process imported "
-            "vllm_gr before starting."
-        )
+    integration = get_current_gr_platform(required=False)
+    if integration is not None:
+        # A plugin can import GR before vendor child hooks are installed. Expose
+        # the saved native entry while those hooks capture their own delegate.
+        if wrapper_installed:
+            EngineCoreProc.run_engine_core = staticmethod(original_run)
+        try:
+            integration.prepare_gr_engine_child()
+            prepared_entry = EngineCoreProc.run_engine_core
+            original_run = (
+                getattr(run_engine_core, "_original_run_engine_core", None)
+                if _has_gr_entrypoint(prepared_entry)
+                else prepared_entry
+            )
+            if not callable(original_run) or _has_gr_entrypoint(original_run):
+                raise RuntimeError("EngineCore child preparation left no callable native delegate")
+            if wrapper_installed:
+                setattr(run_engine_core, "_original_run_engine_core", original_run)
+        finally:
+            if wrapper_installed:
+                EngineCoreProc.run_engine_core = staticmethod(current_entry)
 
     # Validate that original_run looks like a real function from vllm
     # (Skip validation for test mocks)
@@ -420,7 +417,7 @@ def run_engine_core(
 def validate_engine_core_entrypoint_patch() -> str | None:
     from vllm.v1.engine.core import EngineCoreProc
 
-    if EngineCoreProc.run_engine_core is not run_engine_core:
+    if not _has_gr_entrypoint(EngineCoreProc.run_engine_core):
         return "EngineCore process entrypoint wrapper is not installed"
     return None
 

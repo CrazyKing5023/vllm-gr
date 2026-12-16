@@ -3,7 +3,7 @@
 A Beam batch request asks for ranked continuations of a fixed, ordered set of
 prompts. The frontend submits all prompts together. Each prompt keeps its own
 native request ID, scores and beam history, and the caller receives one
-terminal result for the batch on either CUDA or Ascend.
+terminal result for the batch.
 
 ## How a batch runs
 
@@ -68,13 +68,19 @@ step.
 | Batch admission | The wire protocol represents 1 to 8 prompts. Each request must match an exact count in `gr.beam_batch_sizes` (default `[1, 2, 4]`) on every backend, including eager execution. |
 | Engine capacity | Listed batches must fit native active request, uncached Prefill token, context and KV limits. Temporary shortages delay the entire batch. The request beam width must equal the engine's fixed startup beam width. |
 | Dynamic widths | Each supplied schedule is a tuple of length `max_tokens` (1 to 3). Entries in `dynamic_beam_widths` range from 1 to `beam_width`. Entries in `per_parent_beam_widths` range from 1 to `MAX_CANDIDATE_WIDTH`, subject to backend capacity. The first widths must match. Later stages require `input_width * per_parent >= output_width`. |
-| Device and catalog | Ascend budgets Decode rows at the largest input width across Decode stages. Table-constrained requests must match the table depth and fit its candidate capacity. |
+| Device and catalog | Ascend budgets Decode rows at the largest input width across Decode stages. Table-constrained requests must match the table depth and fit its candidate capacity. MLU Beam uses the Catalog for candidate selection and rejects active native structured-output constraints before scheduling. |
 | Output options | Candidate width counts expansions per parent. Retained width counts survivors per prompt. The final retained width bounds `num_return_sequences`. |
+
+Platforms can impose narrower limits than the shared bounds above. The
+[MLU Beam profile](../module/platform_backend.md#mlu-beam-profile) accepts one
+prompt, Trie 0 and three generated tokens. Beam width, candidate width and
+`num_return_sequences` must all be four. MLU rejects `dynamic_beam_widths`
+and `per_parent_beam_widths` in this profile.
 
 Requests and results use wire protocol version 2. Multiprocess clients send
 `SUBMIT_GR_SESSION`; in-process clients invoke the core handler directly. Both
 ends must use the same positional schema. A batch uses the `default` constraint
-resource and can select a Trie per item. See
+resource. Platforms that support multiple Tries can select one per item. See
 [catalog routing](../module/constraint_tables.md#request-routing).
 
 ### What the caller receives

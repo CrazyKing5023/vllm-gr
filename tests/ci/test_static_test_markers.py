@@ -29,10 +29,11 @@ def test_missing_level_and_device(tmp_path: Path) -> None:
     assert len(source(tmp_path, "def test_new(): pass")) == 2
 
 
-def test_inherited_markers_and_class(tmp_path: Path) -> None:
+@pytest.mark.parametrize("device", ["cpu_test", "mlu_test"])  # type: ignore[misc]
+def test_inherited_markers_and_class(tmp_path: Path, device: str) -> None:
     assert not source(
         tmp_path,
-        "pytestmark = pytest.mark.cpu_test\n@pytest.mark.l2\nclass TestX:\n def test_new(self): pass",
+        f"pytestmark = pytest.mark.{device}\n@pytest.mark.l2\nclass TestX:\n def test_new(self): pass",
     )
 
 

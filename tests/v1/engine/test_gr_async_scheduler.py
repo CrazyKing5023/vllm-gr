@@ -3,6 +3,7 @@
 # pytest decorators are untyped in the mypy-only pre-commit environments.
 # mypy: disable-error-code="misc,no-untyped-def,var-annotated,no-untyped-call"
 import asyncio
+from collections import deque
 from contextlib import nullcontext
 from types import MethodType, SimpleNamespace
 from typing import Any, cast
@@ -181,6 +182,65 @@ def test_paused_new_drains_unissued_owner_with_native_kv(
 
     with gr_admission(scheduler):
         assert scheduler.max_num_scheduled_tokens == 32
+
+
+@pytest.mark.l1
+def test_admission_restores_native_queues_and_prefix_cache_after_failure() -> None:
+    scheduler = _scheduler()
+    scheduler.max_num_active_reqs = 1
+    scheduler.max_num_scheduled_tokens = 32
+    scheduler.cache_config.block_size = scheduler.block_size = 8
+    native = scheduler.requests["session-0"]
+    native.num_prompt_tokens = native.num_tokens = 32
+    native.num_computed_tokens = 0
+    native.block_hashes = [b"known-block"]
+    queues = {
+        "waiting": scheduler.waiting,
+        "kv_holding_waiting": scheduler.kv_holding_waiting,
+        "async_kv_waiting": scheduler.async_kv_waiting,
+    }
+    scheduler.waiting.add_request(native)
+    for name, queue in queues.items():
+        ordinary = _RequestStub(request_id=name, is_finished=lambda: False)
+        scheduler.requests[name] = ordinary
+        queue.add_request(ordinary)
+    initial_items = {name: list(queue) for name, queue in queues.items()}
+    native.get_max_cache_hit_length = Mock(return_value=8)
+
+    pool = BlockPool(num_gpu_blocks=8, enable_caching=True, hash_block_size=8)
+    (hit,) = pool.get_new_blocks(1)
+    pool.free_blocks((hit,))
+    lookup = Mock(return_value=(([hit],), 8, 0))
+    allocate = Mock()
+    manager = SimpleNamespace(
+        allocate_slots=allocate,
+        block_pool=pool,
+        coordinator=SimpleNamespace(find_longest_cache_hit=lookup),
+        enable_caching=True,
+        max_model_len=64,
+        num_kv_cache_groups=1,
+        prefix_cache_lookup_enabled=lambda _request: True,
+        watermark_blocks=0,
+    )
+    scheduler.kv_cache_manager = manager
+    add_gr_session(scheduler, make_batch_request())
+
+    with pytest.raises(RuntimeError, match="native scheduling failed"), gr_admission(scheduler):
+        assert list(scheduler.waiting) == [native]
+        assert not scheduler.kv_holding_waiting
+        assert not scheduler.async_kv_waiting
+        assert all(getattr(scheduler, name) is queue for name, queue in queues.items())
+        assert manager.allocate_slots is not allocate
+        assert hit.ref_cnt == 1
+        scheduler.max_num_scheduled_tokens = 0
+        raise RuntimeError("native scheduling failed")
+
+    lookup.assert_called_once_with(native.block_hashes, 8)
+    assert all(getattr(scheduler, name) is queue for name, queue in queues.items())
+    assert {name: list(queue) for name, queue in queues.items()} == initial_items
+    assert scheduler.max_num_scheduled_tokens == 32
+    assert manager.allocate_slots is allocate
+    assert hit.ref_cnt == 0
 
 
 @pytest.mark.parametrize(
@@ -781,7 +841,7 @@ def test_backend_configuration_error_uses_request_error_channel() -> None:
             },
             scheduler_config=SimpleNamespace(async_scheduling=False),
         ),
-        batch_queue=object(),
+        batch_queue=deque(maxlen=2),
         batch_queue_size=2,
         _handle_request_preproc_error=lambda native_request: errors.append(native_request),
     )
@@ -812,7 +872,7 @@ def test_gr_submission_disables_native_stop_ownership() -> None:
             },
             scheduler_config=SimpleNamespace(async_scheduling=True),
         ),
-        batch_queue=object(),
+        batch_queue=deque(maxlen=2),
         batch_queue_size=2,
         preprocess_add_request=preprocess,
         add_request=lambda processed: added.append(processed),

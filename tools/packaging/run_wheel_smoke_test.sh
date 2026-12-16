@@ -50,6 +50,14 @@ cd "$ROOT_DIR"
 echo "Building wheel for ${VLLM_GR_TARGET_DEVICE:-auto-detected device}"
 bash scripts/build_wheel.sh --python "$PYTHON"
 
+# Use the same sdist/env rules as setup.py. The smoke interpreter's hardware
+# can differ from the isolated build environment's hardware.
+WHEEL_TARGET_DEVICE="$("$PYTHON" -c '
+from runpy import run_path
+
+print(run_path("setup.py")["configured_target_device"]() or "")
+')"
+
 shopt -s nullglob
 wheels=(dist/*.whl)
 if [[ ${#wheels[@]} -ne 1 ]]; then
@@ -66,16 +74,16 @@ echo "Importing installed wheel outside the source checkout"
     export PYTHONPATH="$INSTALL_DIR"
     export INSTALL_DIR
     export SOURCE_DIR="$ROOT_DIR"
+    export WHEEL_TARGET_DEVICE
     export VLLM_GR_EXPECTED_VERSION="${VLLM_GR_EXPECTED_VERSION:-}"
-    export VLLM_GR_TARGET_DEVICE="${VLLM_GR_TARGET_DEVICE:-}"
     "$PYTHON" - <<'PY'
 import os
 import tarfile
 from email.parser import BytesParser, Parser
 from importlib import metadata
 from pathlib import Path
+from runpy import run_path
 
-from packaging.requirements import Requirement
 from packaging.version import Version
 
 import vllm_gr
@@ -98,12 +106,14 @@ for module in (
     "platforms.npu.acl_graph",
     "platforms.npu.ops.xllm",
     "platforms.npu.ops.xattention",
+    "v1.worker.mlu.worker",
 ):
     if not origin.parent.joinpath(*module.split(".")).with_suffix(".py").is_file():
         raise SystemExit(f"module missing from installed wheel: {module}")
 
 version = metadata.version("vllm-gr")
-(sdist,) = (Path(os.environ["SOURCE_DIR"]) / "dist").glob("*.tar.gz")
+source_dir = Path(os.environ["SOURCE_DIR"])
+(sdist,) = (source_dir / "dist").glob("*.tar.gz")
 with tarfile.open(sdist) as archive:
     info = archive.extractfile(f"{sdist.name.removesuffix('.tar.gz')}/PKG-INFO")
     if info is None or BytesParser().parsebytes(info.read())["Version"] != version:
@@ -116,18 +126,15 @@ if vllm_gr.__version__ != version:
         f"module/distribution version mismatch: {vllm_gr.__version__} != {version}"
     )
 
-requirements = {
-    Requirement(value).name.lower().replace("_", "-"): str(Requirement(value).specifier)
-    for value in metadata.requires("vllm-gr") or []
-    if Requirement(value).marker is None
-}
-target = os.environ["VLLM_GR_TARGET_DEVICE"]
+wheel_checks = run_path(str(source_dir / "tools/packaging/wheel_requirements.py"))
+requirements = wheel_checks["unconditional_specifiers"](metadata.requires("vllm-gr") or [])
+target = os.environ["WHEEL_TARGET_DEVICE"]
 overridden = any(os.environ.get(name) for name in (
     "VLLM_GR_VERSION_OVERRIDE",
     "SETUPTOOLS_SCM_PRETEND_VERSION_FOR_VLLM_GR",
     "SETUPTOOLS_SCM_PRETEND_VERSION",
 ))
-sdist_metadata = Path(os.environ["SOURCE_DIR"]) / "PKG-INFO"
+sdist_metadata = source_dir / "PKG-INFO"
 if not overridden and sdist_metadata.is_file():
     source_version = Parser().parsestr(sdist_metadata.read_text(encoding="utf-8"))["Version"]
     if version != source_version:
@@ -135,23 +142,23 @@ if not overridden and sdist_metadata.is_file():
 elif not overridden:
     local = Version(version).local
     suffix = local.split(".")[-1] if local else None
-    if target in {"cpu", "npu"} and suffix != target:
+    if target in {"cpu", "mlu", "musa", "npu"} and suffix != target:
         raise SystemExit(f"{target} wheel has wrong version suffix: {version}")
-    if target == "cuda" and suffix in {"cpu", "npu"}:
+    if target == "cuda" and suffix in {"cpu", "mlu", "musa", "npu"}:
         raise SystemExit(f"CUDA wheel has wrong version suffix: {version}")
 if "regex" not in requirements:
     raise SystemExit("wheel is missing its direct regex dependency")
 if target in {"cuda", "npu"}:
     pin = next(
         line.split("#", 1)[0].strip()
-        for line in (Path(os.environ["SOURCE_DIR"]) / f"requirements/{target}.txt").read_text().splitlines()
+        for line in (source_dir / f"requirements/{target}.txt").read_text().splitlines()
         if line.startswith("vllm==")
     )
-    if requirements.get("vllm") != pin.removeprefix("vllm"):
+    if requirements.get("vllm") != {pin.removeprefix("vllm")}:
         raise SystemExit(f"{target} wheel has wrong vLLM requirement: {requirements.get('vllm')}")
 if target == "npu":
     for name, pin in (("torch", "==2.10.0"), ("torch-npu", "==2.10.0.post7")):
-        if requirements.get(name) != pin:
+        if requirements.get(name) != {pin}:
             raise SystemExit(f"NPU wheel has wrong {name} requirement: {requirements.get(name)}")
     if "vllm-ascend" in requirements or "triton-ascend" in requirements:
         raise SystemExit("NPU wheel depends on the legacy provider or a pinned Triton overlay")
@@ -159,16 +166,27 @@ if target == "npu":
                and ep.value == "vllm_gr.platforms.npu:register"
                for ep in metadata.distribution("vllm-gr").entry_points):
         raise SystemExit("native Ascend platform entry point missing from installed wheel")
-if target == "cpu" and "vllm" in requirements:
+if target in {"cpu", "mlu", "musa"} and "vllm" in requirements:
     raise SystemExit(f"{target} wheel unexpectedly depends on vLLM")
+if target == "mlu":
+    for name in ("vllm-mlu", "torch", "torch-mlu", "torch-mlu-ops", "triton"):
+        if name in requirements:
+            raise SystemExit(f"MLU wheel unexpectedly depends on vendor runtime {name}")
+    load_requirements = run_path(str(source_dir / "setup.py"))["load_requirements"]
+    target_requirements = load_requirements(source_dir / "requirements/mlu.txt")
+    try:
+        wheel_checks["check_exact_pins"](target_requirements, requirements)
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
 print(f"vllm-gr {version} from {origin}")
 PY
 )
 
 echo "Running packaging metadata tests"
-"$PYTHON" -m pytest \
-    --confcutdir=tests/packaging \
-    tests/packaging/test_install_metadata.py \
-    -q
+"$PYTHON" -m pytest --confcutdir=tests/packaging tests/packaging/test_install_metadata.py -q
+if [[ "$WHEEL_TARGET_DEVICE" == "mlu" ]]; then
+    echo "Running MLU packaging metadata tests"
+    "$PYTHON" -m pytest --confcutdir=tests/mlu/packaging tests/mlu/packaging/test_mlu_wheel_requirements.py -q
+fi
 
 echo "Wheel smoke test completed successfully."

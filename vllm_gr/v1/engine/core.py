@@ -34,6 +34,21 @@ from vllm_gr.v1.engine.prompt_hash_memo import preprocess_gr_prompt
 logger = init_logger(__name__)
 
 
+def validate_gr_batch_queue(engine: Any) -> None:
+    """Check the native queue and its configured limit before dispatching Beam work."""
+    queue = getattr(engine, "batch_queue", None)
+    size = getattr(engine, "batch_queue_size", 0)
+    if queue is None or size < 2:
+        raise RuntimeError(
+            "beam_search requires a non-blocking EngineCore batch queue with at least two slots"
+        )
+    capacity = getattr(queue, "maxlen", None)
+    if capacity is not None and capacity < size:
+        raise RuntimeError(
+            f"EngineCore batch queue capacity {capacity} is smaller than batch_queue_size {size}"
+        )
+
+
 def loaded_constraint_trie_count(worker: Any) -> int:
     """Read the validated, live table once through the executor startup RPC."""
     backend = current_backend(getattr(worker.model_runner, "constraint_backend", None))
@@ -153,8 +168,7 @@ def _admit_gr_session(self, batch_request) -> None:
         validate_platform_request = getattr(self, "_gr_validate_platform_request", None)
         if validate_platform_request is not None:
             validate_platform_request(batch_request)
-        if self.batch_queue is None or self.batch_queue_size < 2:
-            raise RuntimeError("beam_search requires a non-blocking EngineCore batch queue")
+        validate_gr_batch_queue(self)
         preprocessed_batch = []
         for engine_request in engine_requests:
             tokens = engine_request.prompt_token_ids

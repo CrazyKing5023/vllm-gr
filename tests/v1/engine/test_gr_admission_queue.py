@@ -70,7 +70,7 @@ def bare_core(scheduler, cls):
     core = object.__new__(cls)
     core.scheduler = scheduler
     core.vllm_config = scheduler.vllm_config
-    core.batch_queue = deque()
+    core.batch_queue = deque(maxlen=2)
     core.batch_queue_size = 2
     core.mm_receiver_cache = None
     core.prefix_hash_config = None

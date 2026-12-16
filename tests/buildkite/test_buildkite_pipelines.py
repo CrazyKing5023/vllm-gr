@@ -33,6 +33,19 @@ def test_buildkite_ready_runs_migrated_benchmarks() -> None:
     assert "tests/e2e/test_beam_v1_performance_gpu.py" not in yaml.safe_dump(merge)
 
 
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("pipeline", "key"),
+    [("ready", "unit-tests"), ("merge", "merge-unit-tests")],
+)
+def test_cuda_unit_jobs_select_only_cpu_tests(pipeline: str, key: str) -> None:
+    config = yaml.safe_load((REPO_ROOT / f".buildkite/test-cuda-{pipeline}.yml").read_text())
+    job = next(step for step in config["steps"] if step.get("key") == key)
+    args = shlex.split(job["command"])
+    assert args[args.index("-m") + 1] == (
+        "(l1) and (cpu_test and not gpu_test and not npu_test and not mlu_test)"
+    )
+
+
 def test_buildkite_nightly_targets_exist() -> None:
     for platform in ("cuda", "npu"):
         nightly = yaml.safe_load(

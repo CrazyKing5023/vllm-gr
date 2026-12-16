@@ -47,6 +47,35 @@ The native runner preserves `ASCEND_RT_VISIBLE_DEVICES`. An explicit
 For Merge or Nightly tests, set `ONEREC_MODEL` to the checkpoint directory
 to avoid downloading the model.
 
+## Cambricon MLU checks
+
+Use the Cambricon runtime from the [compatibility table](../../getting_started/installation.md#runtime-compatibility)
+and set `MLU_VISIBLE_DEVICES` to the device IDs assigned to your job.
+`VLLM_GR_TARGET_DEVICE=mlu bash tools/ci/run_test_level.sh pr-device`
+selects L1 MLU and L2 MLU or CPU tests. Device-independent MLU checks under
+`tests/mlu/` retain `cpu_test` and can run in the host lane.
+
+The separate L3 eager Beam regression exercises the frontend, scheduler and
+Worker. It compares Beam results against two full-prefix references produced
+by a native engine. Prepare the
+[OneRec-1.7B checkpoint](../../getting_started/quickstart.md#download-onerec)
+at revision `cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b`. The regression does not
+download weights and skips without `--run-slow`, a `VLLM_GR_TEST_MODEL` path,
+or the required MLU runtime or device. To run it and show skip reasons:
+
+```bash
+VLLM_GR_TARGET_DEVICE=mlu VLLM_GR_TEST_MODEL=/path/to/onerec-1.7b \
+  python -m pytest --strict-test-levels --run-slow -rs -m 'l3 and mlu_test' \
+  tests/mlu/e2e/test_beam_reorder_mlu.py
+```
+
+The default 250-second pytest timeout applies to the entire case, including
+startup and model loading for both engines. The MLU integration team should
+run the regression on assigned hardware when verifying MLU Beam changes and
+require a pass, not a skip. The hosted checks do not currently run this case.
+Integration and maintenance of a dedicated MLU runner, including provisioning
+the pinned snapshot, should follow when MLU CI hardware is available.
+
 ## Select devices and test levels
 
 On shared machines, pass the IDs allocated to your job. The runner uses

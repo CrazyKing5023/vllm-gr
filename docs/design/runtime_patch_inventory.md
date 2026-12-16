@@ -176,7 +176,11 @@ Scope: `core`; backend ID: `null`
 
 Owner: `vllm_gr/v1/engine/core.py, core_socket.py, engine_core_patch.py, and hot_update.py`
 
-Installer: `vllm_gr.v1.engine.engine_core_patch.apply_engine_core_request_patches`
+Shared helpers: `vllm_gr/v1/engine/user_kv_init.py` and `vllm_gr/v1/engine/worker_readiness.py`
+
+Installer: `vllm_gr.patch.install_engine_session_hooks` calls
+`vllm_gr.v1.engine.engine_core_patch.apply_engine_core_request_patches` and
+`vllm_gr.v1.engine.engine_core_patch.patch_engine_core_process_entrypoint`.
 
 A direct EngineCore can first load GR inside the native constructor. The
 new constructor wrapper only handles subsequent calls. In that first call,
@@ -192,6 +196,15 @@ Beam Decode FULL captures at B=1. The policy reads bounds and shapes from live
 graphs. A shape or binding miss for a managed request produces a terminal
 failure receipt with zero sampled tokens. Already issued stages drain before
 Worker retirement releases the session.
+
+The spawned GR entrypoint calls `prepare_gr_engine_child()` with the native
+delegate exposed so the platform can prepare it before GR installs EngineCore
+hooks. MLU uses this hook to prepare vendor startup. The default hook does
+nothing. If an outer plugin wraps the GR entrypoint through `__wrapped__`, GR
+keeps that wrapper installed and delegates only to the prepared native entry.
+
+Beam readiness requires a live EngineCore BatchQueue and at least two
+configured slots. A bounded queue must hold all configured slots.
 
 Risk: `critical`; process roles: `engine_core`
 
@@ -235,6 +248,10 @@ the User KV admission failure path. The lifecycle publishes staged history
 only after the Worker has retired and the session has succeeded. A busy reset is rejected,
 and a failed native reset restores the directory pins.
 
+The MLU Beam scheduler combines the Cambricon scheduling policy with shared GR
+admission, dispatch metadata and retirement. The focused scheduler test covers
+the MLU selection and the Beam integration test exercises the live instance.
+
 Risk: `critical`; process roles: `engine_core`
 
 Scheduling attaches Beam stage and retirement metadata to native scheduler
@@ -251,7 +268,8 @@ Installer: `vllm_gr.v1.worker.sliced_logits_patch.apply_sliced_logits_patch`
 
 CUDA Beam Prefill and Decode enter the vocabulary window scope for their
 logits projection. Ordinary generation calls the native full-vocabulary
-projection and sampler.
+projection and sampler. Integrations that use only full-vocabulary logits
+can disable the installer with `enable_sliced_logits_patch`.
 
 Risk: `medium`; process roles: `worker`
 
@@ -288,6 +306,23 @@ retain the original behavior. Remove this compatibility hook when TorchNPU
 implements the native DeviceAllocator contract.
 
 Risk: `medium`; process roles: `main`, `engine_core`, `worker`
+
+### GR-PATCH-025 — MLU additional_config Filter
+
+Scope: `backend`; backend ID: `mlu`
+
+Owner: `vllm_gr/platforms/mlu/config_patch.py`
+
+Installer: `vllm_gr.platforms.mlu.config_patch.apply_mlu_config_patch`
+
+When the mapping contains GR transport keys, the vendor parser receives a
+shallow copy with only those keys removed. Non-mappings and native-only
+mappings reach the vendor unchanged. The paired vendor parser copies the
+mapping and does not cache the input config identity. Its indexer compatibility
+path can replace `attention_config`; the filter propagates that replacement to
+the live config without replacing its `additional_config` mapping.
+
+Risk: `high`; process roles: `main`, `engine_core`, `worker`
 
 ## Retired patches
 

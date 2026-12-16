@@ -34,8 +34,11 @@ def test_patch_inventories_are_aligned_and_complete() -> None:
         "removal_condition",
     }
 
+    retired_ids = [patch["id"] for patch in inventory["retired_patches"]]
     assert len(patch_ids) == len(set(patch_ids))
-    assert all(re.fullmatch(r"GR-PATCH-\d{3}", patch_id) for patch_id in patch_ids)
+    assert len(retired_ids) == len(set(retired_ids))
+    assert set(patch_ids).isdisjoint(retired_ids)
+    assert all(re.fullmatch(r"GR-PATCH-\d{3}", patch_id) for patch_id in patch_ids + retired_ids)
     assert all(required_fields <= patch.keys() for patch in patches)
 
     runtime_inventory = Path("docs/design/runtime_patch_inventory.md").read_text(encoding="utf-8")
@@ -66,7 +69,7 @@ def test_common_and_selected_platform_patch_ownership_is_unique(
     patches = inventory["patches"]
     assert all(
         (p["scope"] == "core" and p["backend_id"] is None)
-        or (p["scope"] == "backend" and p["backend_id"] in {"cuda", "ascend"})
+        or (p["scope"] == "backend" and p["backend_id"] in {"cuda", "ascend", "mlu"})
         for p in patches
     )
     platforms = {

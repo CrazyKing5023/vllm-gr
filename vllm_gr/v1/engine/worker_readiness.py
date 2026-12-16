@@ -222,6 +222,10 @@ def verify_engine_backend_readiness(engine: Any) -> None:
     parallel = config.parallel_config
     expected = parallel.world_size
     try:
+        if gr.beam_max_width is not None:
+            from vllm_gr.v1.engine.core import validate_gr_batch_queue
+
+            validate_gr_batch_queue(engine)
         if expected > 1 and parallel.distributed_executor_backend == "external_launcher":
             reports = _external_launcher_reports(engine.model_executor, expected)
         else:

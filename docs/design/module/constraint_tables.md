@@ -101,6 +101,24 @@ physical row, which avoids a device readback and keeps the call capture-safe.
 Selection runs outside the captured model forward. Scores are normalized over
 legal candidates at the current prefix.
 
+### MLU
+
+The [MLU backend](../../../vllm_gr/constraints/mlu_backend.py) runs the
+three-stage selection in eager PyTorch on a single `constraint_table_v1` Trie.
+MLU Beam uses full-vocabulary logits without LM-head slicing. The Trie limits
+which tokens can enter Top-K, but `score_selected_tokens()` computes their log
+probabilities using the logsumexp over the entire vocabulary. Ascend instead
+normalizes each row over the legal continuations of its current prefix. This
+can change both cumulative scores and rankings across parent beams, even when
+the legal tokens are identical on both platforms.
+
+Each row is padded to the larger of `K` and the maximum branching factor of
+any prefix at that stage of the Trie. The selector masks padding, stably sorts
+the entire row by descending score, and then takes the first `K` entries.
+Equal-scoring legal tokens retain their canonical ascending token-ID order.
+Temporary candidate memory and sorting work therefore follow the padded width,
+not just the number of children of the active prefixes.
+
 ### CPU
 
 The [CPU backend](../../../vllm_gr/constraints/cpu_backend.py) is a host-table

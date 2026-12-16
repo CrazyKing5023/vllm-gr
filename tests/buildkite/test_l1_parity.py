@@ -50,7 +50,7 @@ def test_parity_is_opt_in_and_uses_the_cuda_image_without_a_gpu_request() -> Non
     assert container["image"] == l4["plugins"][0]["kubernetes"]["podSpec"]["containers"][0]["image"]
     assert "nvidia.com/gpu" not in str(cpu) and cpu["agents"] != l4["agents"]
     assert summary["depends_on"] == [cpu["key"], gpu["key"]]
-    assert "(l1) and (cpu_test and not gpu_test and not npu_test)" in selection()
+    assert "(l1) and (cpu_test and not gpu_test and not npu_test and not mlu_test)" in selection()
 
 
 def test_worker_collections_must_match() -> None:

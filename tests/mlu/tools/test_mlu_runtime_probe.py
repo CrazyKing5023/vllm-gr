@@ -84,13 +84,13 @@ class ProbeVersionTest(unittest.TestCase):
             },
             "vllm": {
                 "status": "imported",
-                "distributions": {"vllm": "0.33.0+mlu0.18.0.pt214"},
-                "module_version": "0.33.0",
+                "distributions": {"vllm": "0.34.0+mlu0.18.1.pt214"},
+                "module_version": "0.34.0",
             },
             "vllm_mlu": {
                 "status": "imported",
-                "distributions": {"vllm-mlu": "0.18.0+vllm0.33.0.pt214"},
-                "module_version": "0.18.0",
+                "distributions": {"vllm-mlu": "0.18.1+vllm0.34.0.pt214"},
+                "module_version": "0.18.1",
             },
         }
 
@@ -114,9 +114,12 @@ class ProbeVersionTest(unittest.TestCase):
     def test_rejects_importable_runtimes_with_missing_or_different_build_metadata(self) -> None:
         cases = (
             ("torch_mlu", "torch-mlu", "1.35.1"),
-            ("vllm", "vllm", "0.33.0"),
+            ("vllm", "vllm", "0.34.0"),
+            ("vllm", "vllm", "0.33.0+mlu0.18.0.pt214"),
             ("vllm", "vllm", None),
-            ("vllm_mlu", "vllm-mlu", "0.18.0+vllm0.33.0.pt213"),
+            ("vllm_mlu", "vllm-mlu", "0.18.0+vllm0.33.0.pt214"),
+            ("vllm_mlu", "vllm-mlu", "0.18.1+vllm0.34.0.pt213"),
+            ("vllm_mlu", "vllm-mlu", None),
         )
         for name, distribution, version in cases:
             with self.subTest(runtime=name, distribution_version=version):
