@@ -40,6 +40,19 @@ if [[ $width != 4 && ( $paged_decode == 1 || $mode != eager ) ]]; then
   echo "Paged Decode and GR graphs require width 4" >&2
   exit 2
 fi
+auto_kv_budget=${MLU_SMOKE_AUTO_KV_BUDGET:-0}
+case "$auto_kv_budget" in
+  0) ;;
+  1)
+    if [[ $paged_decode != 1 ]]; then
+      echo "MLU_SMOKE_AUTO_KV_BUDGET requires paged Decode" >&2
+      exit 2
+    fi
+    # A reused startup plan supplies an explicit KV budget and skips profiling.
+    export MLU_SMOKE_AUTO_KV_BUDGET=1 VLLM_ENABLE_STARTUP_PLAN=0 VLLM_LOGGING_LEVEL=INFO
+    ;;
+  *) echo "MLU_SMOKE_AUTO_KV_BUDGET must be 0 or 1" >&2; exit 2 ;;
+esac
 if [[ -n ${MLU_IMAGE_DIGEST:-} ]]; then
   startup+=(--image-digest "$MLU_IMAGE_DIGEST")
 fi
@@ -119,15 +132,31 @@ if [[ $width == 4 ]]; then
   run_probe lifecycle probe_gr_beam_lifecycle.py --profile "$profile" "${catalog[@]}" "${execution[@]}" --case "$lifecycle_case"
 fi
 
-python3 - "$profile" "$width" "$mode" "$paged_decode" "${MLU_IMAGE_DIGEST:-}" <<'PY'
+python3 - "$profile" "$width" "$mode" "$paged_decode" "$auto_kv_budget" "${MLU_IMAGE_DIGEST:-}" <<'PY'
 import json
+import re
 import sys
 from importlib import metadata
 from pathlib import Path
 
-profile, width, mode, paged_decode, image_digest = sys.argv[1:]
+profile, width, mode, paged_decode, auto_kv_budget, image_digest = sys.argv[1:]
 reports = {path.stem: path.name for path in sorted(Path(".").glob("*.json"))}
 offline = json.loads(Path(reports["offline"]).read_text())
+reserved_workspace_bytes = None
+if auto_kv_budget == "1":
+    reservation = re.search(
+        r"Reserved ([1-9][0-9]*) bytes from native KV memory for paged Beam Decode",
+        Path("offline.log").read_text(),
+    )
+    if reservation is None:
+        raise SystemExit("No paged Beam workspace reservation recorded in offline.log")
+    reserved_workspace_bytes = int(reservation.group(1))
+    workspace_bytes = offline["requests"][0]["trace"]["device_memory"]["private_kv_bytes"]
+    if reserved_workspace_bytes != workspace_bytes:
+        raise SystemExit(
+            f"Reserved {reserved_workspace_bytes} bytes for a {workspace_bytes}-byte Beam workspace"
+        )
+
 summary = {
     "status": "passed",
     "profile": profile,
@@ -138,6 +167,8 @@ summary = {
     "dtype": "bfloat16",
     "graph_mode": mode,
     "paged_decode": paged_decode == "1",
+    "automatic_kv_budget": auto_kv_budget == "1",
+    "reserved_workspace_bytes": reserved_workspace_bytes,
     "native_reference": offline["native_reference"] is not None,
     "image_digest": image_digest or None,
     "catalog_digest": offline["artifact_digest"],

@@ -9,6 +9,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 from collections import defaultdict
 from dataclasses import dataclass
 from importlib import metadata
@@ -190,7 +191,7 @@ def fixture(tokenizer, model, directory, profile=DEFAULT_PROFILE):
 
 
 def engine_options(model, width=WIDTH):
-    return {
+    options = {
         "model": str(model),
         "tokenizer": str(model),
         "dtype": "bfloat16",
@@ -203,10 +204,12 @@ def engine_options(model, width=WIDTH):
         "max_num_seqs": max(width, WIDTH),
         "max_logprobs": max(width, WIDTH),
         "block_size": BLOCK_SIZE,
-        "kv_cache_memory_bytes": 256 * 1024**2,
         "disable_log_stats": True,
         "seed": 0,
     }
+    if os.environ.get("MLU_SMOKE_AUTO_KV_BUDGET") != "1":
+        options["kv_cache_memory_bytes"] = 256 * 1024**2
+    return options
 
 
 def beam_profile(

@@ -75,6 +75,8 @@ class MLUGRWorker(MLUWorker):
             raise ValueError(
                 f"MLU paged Beam workspace requires {workspace} bytes within the KV memory budget"
             )
+        # The pinned vendor profiler publishes total KV and non-KV bytes here.
+        # block_memory and peak_memory are the values returned by get_memory_usage().
         self.available_kv_cache_memory_bytes -= workspace
         self.block_memory -= workspace
         self.peak_memory += workspace

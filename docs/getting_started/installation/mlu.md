@@ -65,6 +65,12 @@ that vLLM-GR and its MLU platform module are imported from the installed wheel.
 Find the verified paths in `installed_origin.json` and the report index and
 effective settings in `summary.json`.
 
+Set `MLU_SMOKE_AUTO_KV_BUDGET=1` on the same paged smoke command to exercise
+automatic KV sizing. The Beam probes omit the explicit KV budget, and the
+script disables startup plan reuse for this run. It checks the reservation
+in `offline.log` against the allocated Beam workspace and records the byte
+count in `summary.json`.
+
 For serving with your own OneRec Video table, follow the
 [catalog and request walkthrough](../../../examples/offline_inference/beam_search/README.md#prepare-the-onerec-video-task-catalog)
 and use the runtime settings below. Quality evaluation with labeled Video
