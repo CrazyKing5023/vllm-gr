@@ -188,3 +188,101 @@ def test_startup_probe_keeps_native_diagnostics_off_stdout(tmp_path: Path) -> No
     assert json.loads(report) == {"status": "passed", "image_digest": "test"}
     for diagnostic in ("runtime import", "child worker", "native shutdown"):
         assert diagnostic in result.stderr
+
+
+@pytest.fixture  # type: ignore[misc]
+def smoke_wheel_site(tmp_path: Path) -> Path:
+    site = tmp_path / "site-packages"
+    module_files = (
+        "vllm_gr/__init__.py",
+        "vllm_gr/platforms/__init__.py",
+        "vllm_gr/platforms/mlu/__init__.py",
+        "vllm_gr/platforms/mlu/platform.py",
+    )
+    for name in module_files:
+        module = site / name
+        module.parent.mkdir(parents=True, exist_ok=True)
+        module.touch()
+
+    dist_info = site / "vllm_gr-0.34.0+mlu.dist-info"
+    dist_info.mkdir()
+    (dist_info / "METADATA").write_text("Name: vllm-gr\nVersion: 0.34.0+mlu\n")
+    (dist_info / "WHEEL").write_text("Wheel-Version: 1.0\n")
+    (dist_info / "RECORD").write_text("".join(f"{name},,\n" for name in module_files))
+    return site
+
+
+def test_startup_origin_only_reports_both_wheel_modules(
+    tmp_path: Path, smoke_wheel_site: Path
+) -> None:
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "tools/mlu/probe_gr_startup.py"),
+            "--installed-origin-only",
+        ],
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": str(smoke_wheel_site)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == {
+        "status": "passed",
+        "package_origins": {
+            "vllm-gr": str((smoke_wheel_site / "vllm_gr/__init__.py").resolve()),
+            "mlu_platform": str((smoke_wheel_site / "vllm_gr/platforms/mlu/platform.py").resolve()),
+        },
+    }
+
+
+@pytest.mark.parametrize("mode", ["combined", "decode"])  # type: ignore[misc]
+@pytest.mark.parametrize("shadow_mlu_platform", [False, True])  # type: ignore[misc]
+def test_graph_release_smoke_rejects_checkout_imports(
+    tmp_path: Path, smoke_wheel_site: Path, mode: str, shadow_mlu_platform: bool
+) -> None:
+    checkout = tmp_path / "checkout"
+    if shadow_mlu_platform:
+        # Keep the wheel's top-level package but redirect only the platform import.
+        shadow_module = checkout / "vllm_gr/platforms/mlu/platform.py"
+        mlu_package = smoke_wheel_site / "vllm_gr/platforms/mlu"
+        (mlu_package / "__init__.py").write_text(
+            f"__path__.insert(0, {str(shadow_module.parent)!r})\n"
+        )
+    else:
+        shadow_module = checkout / "vllm_gr/__init__.py"
+    shadow_module.parent.mkdir(parents=True)
+    shadow_module.touch()
+
+    binary_dir = tmp_path / "bin"
+    binary_dir.mkdir()
+    (binary_dir / "python3").symlink_to(sys.executable)
+    reports = tmp_path / "reports"
+    result = subprocess.run(
+        [
+            "bash",
+            str(REPO_ROOT / "tools/mlu/run_release_smoke.sh"),
+            "onerec",
+            str(tmp_path),
+            "4",
+            str(reports),
+        ],
+        cwd=checkout,
+        env={
+            **os.environ,
+            "PATH": f"{binary_dir}{os.pathsep}{os.environ.get('PATH', os.defpath)}",
+            "PYTHONPATH": os.pathsep.join((str(checkout), str(smoke_wheel_site))),
+            "MLU_SMOKE_GRAPH_MODE": mode,
+            "MLU_SMOKE_PAGED_DECODE": "1",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert f"vllm-gr imported from {shadow_module.resolve()}, expected " in result.stderr
+    (run,) = reports.iterdir()
+    assert (run / "installed_origin.log").is_file()
+    for name in ("environment.log", "offline.log", "http.log", "lifecycle.log", "summary.json"):
+        assert not (run / name).exists()

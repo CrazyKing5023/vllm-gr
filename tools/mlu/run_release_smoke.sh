@@ -57,8 +57,8 @@ if [[ $# -eq 5 ]]; then
   catalog+=(--sid-catalog "$catalog_dir/$(basename -- "$5")")
 fi
 
-# Keep the installed wheel on the import path and make the probe's Worker
-# extensions importable in the spawned engine without adding the checkout.
+# Make the probe's Worker extensions importable in the spawned engine.
+# Check the resulting import path before running any runtime probes.
 export PYTHONPATH="$tools${PYTHONPATH:+:$PYTHONPATH}"
 export VLLM_GR_TARGET_DEVICE=mlu
 unset VLLM_USE_V2_MODEL_RUNNER
@@ -104,6 +104,7 @@ else:
 PY
 }
 
+run_probe installed_origin probe_gr_startup.py --installed-origin-only
 run_logged environment vllm check-env --gr
 if [[ $profile == onerec && $width == 4 && $mode == eager ]]; then
   run_probe startup probe_gr_startup.py "${startup[@]}"

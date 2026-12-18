@@ -60,8 +60,10 @@ standard `vllm serve --gr` with sequential and concurrent requests, and
 request cancellation and failure recovery. The public fixture has four SIDs.
 Set `MLU_SMOKE_GRAPH_MODE=decode` or `combined` on the same command to
 qualify Decode or Prefill-plus-Decode graph execution. The eager and graph
-smokes select paged Decode for this OneRec profile. Find the individual
-reports and effective settings in the run's `summary.json`.
+smokes select paged Decode for this OneRec profile. Each mode first verifies
+that vLLM-GR and its MLU platform module are imported from the installed wheel.
+Find the verified paths in `installed_origin.json` and the report index and
+effective settings in `summary.json`.
 
 For serving with your own OneRec Video table, follow the
 [catalog and request walkthrough](../../../examples/offline_inference/beam_search/README.md#prepare-the-onerec-video-task-catalog)
