@@ -230,7 +230,10 @@ class ModelRunnerTest(TestCase):
         worker = object.__new__(MLUGRWorker)
         worker.vllm_config = SimpleNamespace(parallel_config=sentinel.parallel_config)
         worker.model_config = SimpleNamespace(
-            get_num_kv_heads=lambda _: 2, get_head_size=lambda: 8, dtype=torch.bfloat16
+            get_num_kv_heads=lambda _: 2,
+            get_head_size=lambda: 8,
+            dtype=torch.bfloat16,
+            max_model_len=1024,
         )
         worker.cache_config = SimpleNamespace(kv_cache_memory_bytes=None)
         native_bytes = 1024 * 1024
@@ -250,9 +253,13 @@ class ModelRunnerTest(TestCase):
             ),
             patch.object(GRConfig, "from_vllm_config", return_value=gr),
             patch.object(MLUWorker, "determine_available_memory", return_value=native_bytes),
-            patch.object(worker, "get_kv_cache_spec", return_value=dict.fromkeys(layers)),
+            patch.object(
+                worker,
+                "get_kv_cache_spec",
+                return_value=dict.fromkeys(layers, SimpleNamespace(block_size=16)),
+            ),
         ):
-            actual = MLUBeamKVPool(layers, width=128).device_bytes
+            actual = MLUBeamKVPool(layers, width=128, max_prompt_length=1024).device_bytes
             self.assertEqual(worker.determine_available_memory(), native_bytes - actual)
             self.assertEqual(worker.available_kv_cache_memory_bytes, native_bytes - actual)
             self.assertEqual(worker.block_memory, native_bytes - actual)

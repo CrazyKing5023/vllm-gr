@@ -74,10 +74,10 @@ shape on the MLU. Use `--profile qwen3` with the corresponding snapshot.
 python tools/mlu/probe_attention.py --widths 1 4 32 128
 ```
 
-The Attention probe compares the vendor paged Prefill and split Decode with
-a dense FP32 reference on the same MLU. Split Decode uses shared `LBHNC`
-prefix pages, each Beam's private suffix, and FP32 LSE merge. Memory figures
-include the reference calculation. Establish model capacity and support for
+The Attention probe compares vendor paged Prefill and an isolated prefix/suffix
+LSE merge with a dense FP32 reference on the same MLU. The serving backend
+normalizes the prefix and suffix in one pass to keep BF16 ranking stable.
+Probe memory figures include the reference calculation. Establish model capacity and support for
 each width with integrated model tests.
 
 ## Verify Qwen3-0.6B GR Beam

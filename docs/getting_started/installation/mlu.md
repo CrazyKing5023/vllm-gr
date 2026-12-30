@@ -145,8 +145,17 @@ The pinned TMO call indexes one pair of K and V tensors through a block table.
 The current paged path mirrors complete native prompt pages into its workspace
 once per request, including on a prefix-cache hit. All beams in that request
 share the mirrored pages and have separate tail pages in the same workspace.
-This path discards the attention normalization output. The split path uses
-FP32 log-sum-exp to combine results from separate prefix and suffix calls.
+Each Decode call normalizes the prefix and the suffix together and skips the
+log-sum-exp output. With the default split storage, the shared prompt remains
+in native KV and the private suffix lives in a separate pool. The Attention
+backend stages complete prompt pages once per layer in a reusable one-layer
+workspace and copies only the partial page and private tokens per Beam. The
+Worker reserves this workspace alongside the private suffix before automatic
+native KV sizing.
+
+On a prefix-cache hit with one uncached final prompt token, GR Prefill uses
+native paged FlashAttention and unfused Q/K normalization and RoPE. This
+keeps the cache hit and matches the cold Prefill rounding path.
 
 The option defaults to `false` and requires the fixed `W=K=4` Beam profile on
 the Qwen3 architecture, including OneRec. Use BF16 and native `enforce-eager: true`.

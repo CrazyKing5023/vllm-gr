@@ -55,7 +55,15 @@ class TestMLUBeamAttention(unittest.TestCase):
                 with self.subTest(prompt_length=prompt_length):
                     self._check_two_decode_stages(prompt_length, paged=True)
 
-    def _check_two_decode_stages(self, prompt_length: int, *, paged: bool = False) -> None:
+    def test_split_workspace_uses_one_copy_of_wide_beam_prompt_pages(self) -> None:
+        with torch.inference_mode():
+            for width in (32, 128):
+                with self.subTest(width=width):
+                    self._check_two_decode_stages(1024, width=width)
+
+    def _check_two_decode_stages(
+        self, prompt_length: int, *, paged: bool = False, width: int = _WIDTH
+    ) -> None:
         from vllm_mlu import _mlu_ops, mlu_config
 
         from vllm_gr.v1.attention.backends.beam_attn_mlu import (
@@ -112,14 +120,21 @@ class TestMLUBeamAttention(unittest.TestCase):
             pool = MLUPagedBeamKVPool({name: layer}, _WIDTH, max_prompt_length=20)
             pool.prepare_prompt(pages, prompt_length)
         else:
-            pool = MLUBeamKVPool({name: layer}, _WIDTH)
-        stage_one_key = values(_WIDTH, _KV_HEADS, _HEAD_SIZE)
-        stage_one_value = values(_WIDTH, _KV_HEADS, _HEAD_SIZE)
-        stage_two_key = values(_WIDTH, _KV_HEADS, _HEAD_SIZE)
-        stage_two_value = values(_WIDTH, _KV_HEADS, _HEAD_SIZE)
-        parent_ids = torch.tensor([1, 0, 1, -7], dtype=torch.int32)
-        active_one = torch.tensor([True, True, False, False])
-        active_two = torch.tensor([True, True, True, False])
+            pool = MLUBeamKVPool({name: layer}, width, max_prompt_length=prompt_length)
+        stage_one_key = values(width, _KV_HEADS, _HEAD_SIZE)
+        stage_one_value = values(width, _KV_HEADS, _HEAD_SIZE)
+        stage_two_key = values(width, _KV_HEADS, _HEAD_SIZE)
+        stage_two_value = values(width, _KV_HEADS, _HEAD_SIZE)
+        groups = width // _WIDTH
+        parent_ids = torch.arange(0, width, _WIDTH, dtype=torch.int32).repeat_interleave(_WIDTH)
+        parent_ids += torch.tensor([1, 0, 1, -7], dtype=torch.int32).repeat(groups)
+        active_one = torch.tensor([True, True, False, False]).repeat(groups)
+        active_two = torch.tensor([True, True, True, False]).repeat(groups)
+        oracle_rows = (
+            torch.arange(width)
+            if groups == 1
+            else torch.tensor([0, 1, 2, 3, width - 4, width - 3, width - 2, width - 1])
+        )
 
         def check_stage(
             key: torch.Tensor,
@@ -128,7 +143,7 @@ class TestMLUBeamAttention(unittest.TestCase):
             expected_key: torch.Tensor,
             expected_value: torch.Tensor,
         ) -> None:
-            query = values(_WIDTH, _QUERY_HEADS, _HEAD_SIZE)
+            query = values(width, _QUERY_HEADS, _HEAD_SIZE)
             q, k, v = [tensor.to(device) for tensor in (query, key, value)]
             output = torch.empty_like(q)
             lengths = expected_key.shape[1]
@@ -144,21 +159,33 @@ class TestMLUBeamAttention(unittest.TestCase):
                 ) as flash_attention,
             ):
                 impl.forward(layer, q, k, v, cache, None, output)
-            dense_key = torch.cat((prefix_key.expand(_WIDTH, -1, -1, -1), expected_key), dim=1)
+            rows = oracle_rows.numel()
+            dense_key = torch.cat(
+                (prefix_key.expand(rows, -1, -1, -1), expected_key[oracle_rows]), dim=1
+            )
             dense_value = torch.cat(
-                (prefix_value.expand(_WIDTH, -1, -1, -1), expected_value), dim=1
+                (prefix_value.expand(rows, -1, -1, -1), expected_value[oracle_rows]), dim=1
             )
             self.assertEqual(
                 [call.kwargs["return_lse"] for call in flash_attention.call_args_list],
-                [False] if paged else [True, True],
+                [False],
             )
-            if paged:
+            if paged or groups == 1:
                 self._assert_paged_call(
                     flash_attention.call_args.kwargs, prompt_length, active, dense_key, dense_value
                 )
-            expected = _dense_attention(query, dense_key, dense_value)
-            expected[~active] = 0
-            torch.testing.assert_close(output.cpu().float(), expected, atol=0.02, rtol=0)
+            else:
+                tables = flash_attention.call_args.kwargs["block_tables"].cpu()
+                complete_pages = prompt_length // _BLOCK_SIZE
+                torch.testing.assert_close(
+                    tables[:, :complete_pages], tables[:1, :complete_pages].expand(width, -1)
+                )
+                assert tables[:, complete_pages:].unique().numel() == width
+            expected = _dense_attention(query[oracle_rows], dense_key, dense_value)
+            expected[~active[oracle_rows]] = 0
+            torch.testing.assert_close(
+                output.cpu()[oracle_rows].float(), expected, atol=0.02, rtol=0
+            )
 
         check_stage(
             stage_one_key,

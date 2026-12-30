@@ -8,7 +8,7 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import torch
@@ -16,7 +16,9 @@ from vllm_mlu import _mlu_ops
 from vllm_mlu.v1.attention.backends.tmo_flash_attn import (
     TMOFlashAttentionBackend,
     TMOFlashAttentionImpl,
+    TMOFlashAttentionMetadataBuilder,
 )
+from vllm_mlu.v1.attention.backends.utils import MLUInferMode
 
 from vllm_gr.platforms.mlu.profile import MLU_BEAM_STEPS
 
@@ -26,6 +28,7 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.attention import Attention
     from vllm.platforms.interface import DeviceCapability
     from vllm.v1.kv_cache_interface import KVCacheSpec
+    from vllm_mlu.v1.attention.backends.utils import MLUCommonAttentionMetadata
 
 _MAX_SUFFIX_LENGTH = MLU_BEAM_STEPS - 1
 _PRIVATE_PAGES_PER_BEAM = 2
@@ -41,13 +44,15 @@ class _LayerKV:
 @dataclass(frozen=True)
 class _DecodeContext:
     layers: Mapping[str, _LayerKV]
+    block_ids: torch.Tensor
     block_tables: torch.Tensor
     prompt_length: int
     active_rows: torch.Tensor
     suffix_length: int
     query_offsets: torch.Tensor
-    prefix_offsets: torch.Tensor
-    suffix_offsets: torch.Tensor
+    kv_offsets: torch.Tensor
+    workspace: torch.Tensor
+    tail: torch.Tensor
 
 
 @dataclass(frozen=True)
@@ -72,6 +77,19 @@ class _PagedDecodeContext:
 _ACTIVE_DECODE: ContextVar[_DecodeContext | _PagedDecodeContext | None] = ContextVar(
     "mlu_gr_decode", default=None
 )
+
+
+_GR_PREFILL = ContextVar("mlu_gr_prefill", default=False)
+
+
+@contextmanager
+def mlu_beam_prefill() -> Iterator[None]:
+    """Identify the GR stage-zero call to the native model runner."""
+    token = _GR_PREFILL.set(True)
+    try:
+        yield
+    finally:
+        _GR_PREFILL.reset(token)
 
 
 @contextmanager
@@ -147,14 +165,27 @@ class MLUBeamKVPool:
 
     @staticmethod
     def estimate_device_bytes(
-        num_layers: int, width: int, kv_heads: int, head_size: int, dtype: torch.dtype
+        num_layers: int,
+        width: int,
+        kv_heads: int,
+        head_size: int,
+        dtype: torch.dtype,
+        *,
+        block_size: int,
+        max_prompt_length: int,
     ) -> int:
-        """Include the private keys, values, duplicate-safe reorder and offsets."""
+        """Include the private KV, reorder buffer, and one reusable layer workspace."""
         suffix_bytes = num_layers * 2 * width * _MAX_SUFFIX_LENGTH * kv_heads * head_size
-        return 2 * suffix_bytes * dtype.itemsize + (width + 1) * torch.int32.itemsize
+        pages = max_prompt_length // block_size + width * _PRIVATE_PAGES_PER_BEAM
+        scratch_bytes = 2 * (pages + 1) * kv_heads * block_size * head_size
+        offsets_bytes = (width + 1 + pages) * torch.int32.itemsize
+        return (2 * suffix_bytes + scratch_bytes) * dtype.itemsize + offsets_bytes
 
-    def __init__(self, layers: Mapping[str, Attention], width: int) -> None:
+    def __init__(
+        self, layers: Mapping[str, Attention], width: int, *, max_prompt_length: int
+    ) -> None:
         self._width = width
+        self._max_prompt_length = max_prompt_length
         caches = _native_prefix_caches(layers, width)
         first_key = next(iter(caches.values()))[0]
         self._device = first_key.device
@@ -164,6 +195,19 @@ class MLUBeamKVPool:
             (len(caches), 2, width, _MAX_SUFFIX_LENGTH, kv_heads, head_size)
         )
         self._reorder_buffer = torch.empty_like(self._suffix)
+        prefix_pages = max_prompt_length // self._block_size
+        private_pages = width * _PRIVATE_PAGES_PER_BEAM
+        pages = prefix_pages + private_pages
+        # Reuse this staging buffer across layers. The last page is a temporary
+        # source for broadcasting the partial prompt page to the private tails.
+        self._workspace = first_key.new_empty((2, pages + 1, kv_heads, self._block_size, head_size))
+        self._tail = self._workspace[:, prefix_pages:pages].unflatten(
+            1, (width, _PRIVATE_PAGES_PER_BEAM)
+        )
+        self._prefix_page_ids = torch.arange(prefix_pages, dtype=torch.int32, device=self._device)
+        self._private_page_ids = torch.arange(
+            prefix_pages, pages, dtype=torch.int32, device=self._device
+        ).view(width, _PRIVATE_PAGES_PER_BEAM)
         self._layers = {
             name: _LayerKV(paged_key, paged_value, suffix)
             for (name, (paged_key, paged_value)), suffix in zip(
@@ -174,8 +218,18 @@ class MLUBeamKVPool:
 
     @property
     def device_bytes(self) -> int:
-        """Persistent device bytes owned by the pool, excluding shared prompt pages."""
-        return self._query_offsets.nbytes + self._suffix.nbytes + self._reorder_buffer.nbytes
+        """Persistent device bytes owned by the pool, excluding native KV."""
+        return sum(
+            tensor.nbytes
+            for tensor in (
+                self._query_offsets,
+                self._suffix,
+                self._reorder_buffer,
+                self._workspace,
+                self._prefix_page_ids,
+                self._private_page_ids,
+            )
+        )
 
     def decode(
         self,
@@ -186,24 +240,36 @@ class MLUBeamKVPool:
     ) -> AbstractContextManager[None]:
         """Route one synchronous eager model forward through private suffix attention."""
         _check_active_rows(active_rows, self._width, self._device)
-        if prompt_length < 1 or not 1 <= suffix_length <= _MAX_SUFFIX_LENGTH:
+        if not 1 <= prompt_length <= self._max_prompt_length or not (
+            1 <= suffix_length <= _MAX_SUFFIX_LENGTH
+        ):
             raise ValueError(
-                "MLU Beam attention requires a nonempty prompt and one or two suffix tokens"
+                "MLU Beam attention requires a prompt within capacity and one or two suffix tokens"
             )
         num_prompt_blocks = _check_prompt_blocks(
             block_ids, prompt_length, self._block_size, self._device
         )
-        block_tables = block_ids[:num_prompt_blocks].expand(self._width, -1).contiguous()
+        full_pages, partial_tokens = divmod(prompt_length, self._block_size)
+        tail_pages = (partial_tokens + suffix_length + self._block_size - 1) // self._block_size
+        block_tables = torch.cat(
+            (
+                self._prefix_page_ids[:full_pages].expand(self._width, -1),
+                self._private_page_ids[:, :tail_pages],
+            ),
+            dim=1,
+        )
         return _activate_decode(
             _DecodeContext(
                 self._layers,
+                block_ids[:num_prompt_blocks].long(),
                 block_tables,
                 prompt_length,
                 active_rows,
                 suffix_length,
                 self._query_offsets,
-                self._query_offsets * prompt_length,
-                self._query_offsets * suffix_length,
+                self._query_offsets * (prompt_length + suffix_length),
+                self._workspace,
+                self._tail,
             )
         )
 
@@ -366,15 +432,46 @@ class MLUPagedBeamKVPool:
         self._prompt_length = None
 
 
-def _packed_lse(query: torch.Tensor, lse: torch.Tensor | None) -> torch.Tensor:
-    if (
-        lse is None
-        or lse.dtype != torch.float32
-        or lse.device != query.device
-        or lse.shape != (query.shape[1], query.shape[0])
+def _stage_split_cache(layer: _LayerKV, decode: _DecodeContext) -> None:
+    block_size = layer.paged_key.shape[2]
+    full_pages, partial_tokens = divmod(decode.prompt_length, block_size)
+    for source, suffix, workspace, tail in zip(
+        (layer.paged_key, layer.paged_value),
+        layer.suffix,
+        decode.workspace,
+        decode.tail,
+        strict=True,
     ):
-        raise RuntimeError("MLU Beam attention requires packed FP32 log-sum-exp")
-    return lse.transpose(0, 1).unsqueeze(-1)
+        if full_pages:
+            torch.index_select(source, 0, decode.block_ids[:full_pages], out=workspace[:full_pages])
+        if partial_tokens:
+            partial_page = workspace[-1:]
+            torch.index_select(source, 0, decode.block_ids[full_pages:], out=partial_page)
+            tail[:, 0, :, :partial_tokens].copy_(partial_page[0, :, :partial_tokens])
+        for index in range(decode.suffix_length):
+            page, offset = divmod(partial_tokens + index, block_size)
+            tail[:, page, :, offset].copy_(suffix[:, index])
+
+
+class MLUBeamAttentionMetadataBuilder(TMOFlashAttentionMetadataBuilder):
+    def build(
+        self,
+        common_prefix_len: int,
+        common_attn_metadata: MLUCommonAttentionMetadata,
+        fast_build: bool = False,
+    ):
+        meta = common_attn_metadata
+        if (
+            _GR_PREFILL.get()
+            and meta.infer_mode is MLUInferMode.DECODE_ONLY
+            and meta.num_reqs == meta.num_actual_tokens == meta.max_query_len == 1
+            and meta.max_seq_len > 1
+        ):
+            # The one uncached final prompt query can see every existing key.
+            # Keep the native KV write, but use paged Prefill FlashAttention and
+            # avoid the separately rounded single-token QK norm/RoPE/KV fusion.
+            meta = replace(meta, infer_mode=MLUInferMode.PREFILL_ONLY, causal=False)
+        return super().build(common_prefix_len, meta, fast_build)
 
 
 class MLUBeamAttentionBackend(TMOFlashAttentionBackend):
@@ -384,6 +481,10 @@ class MLUBeamAttentionBackend(TMOFlashAttentionBackend):
     def supports_compute_capability(cls, capability: DeviceCapability | None) -> bool:
         # MLU580 exposes Cambricon capability 6.0 for the TMO kernels.
         return capability is not None and (capability.major, capability.minor) == (6, 0)
+
+    @staticmethod
+    def get_builder_cls() -> type[MLUBeamAttentionMetadataBuilder]:
+        return MLUBeamAttentionMetadataBuilder
 
     @staticmethod
     def get_impl_cls() -> type[MLUBeamAttentionImpl]:
@@ -430,9 +531,7 @@ class MLUBeamAttentionImpl(TMOFlashAttentionImpl):
         kv_offsets: torch.Tensor,
         kv_length: int,
         block_tables: torch.Tensor | None = None,
-        *,
-        return_lse: bool,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+    ) -> torch.Tensor:
         result = _mlu_ops.flash_attention(
             q=query,
             k=key,
@@ -447,15 +546,11 @@ class MLUBeamAttentionImpl(TMOFlashAttentionImpl):
             softmax_scale=self.scale,
             is_causal=False,
             compute_dtype=torch.float32,
-            return_lse=return_lse,
+            return_lse=False,
             block_tables=block_tables,
         )
-        # The pinned binding returns only the output Tensor when LSE is disabled.
-        if isinstance(result, torch.Tensor):
-            if return_lse:
-                raise RuntimeError("MLU Beam attention requires packed FP32 log-sum-exp")
-            return result, None
-        return result
+        # The pinned binding returns a bare Tensor with LSE disabled.
+        return result if isinstance(result, torch.Tensor) else result[0]
 
     def forward(
         self,
@@ -511,7 +606,7 @@ class MLUBeamAttentionImpl(TMOFlashAttentionImpl):
             ].unbind(0)
             key_slot.copy_(torch.where(active, key, key_slot))
             value_slot.copy_(torch.where(active, value, value_slot))
-            result, _ = self._attend(
+            result = self._attend(
                 query,
                 paged.key_cache,
                 paged.value_cache,
@@ -520,7 +615,6 @@ class MLUBeamAttentionImpl(TMOFlashAttentionImpl):
                 decode.kv_offsets,
                 decode.kv_length,
                 decode.block_tables,
-                return_lse=False,
             )
             return result.masked_fill_(~active, 0)
 
@@ -529,36 +623,18 @@ class MLUBeamAttentionImpl(TMOFlashAttentionImpl):
         key_slot, value_slot = suffix[:, :, decode.suffix_length - 1].unbind(0)
         key_slot.copy_(torch.where(active, key, key_slot))
         value_slot.copy_(torch.where(active, value, value_slot))
-        prefix_output, prefix_lse = self._attend(
+        # A single softmax avoids merging separately rounded BF16 outputs. The
+        # current layer stages each full prompt page once, regardless of width.
+        _stage_split_cache(layer_kv, decode)
+        staged_key, staged_value = decode.workspace.unbind(0)
+        result = self._attend(
             query,
-            layer_kv.paged_key,
-            layer_kv.paged_value,
+            staged_key,
+            staged_value,
             output,
             decode.query_offsets,
-            decode.prefix_offsets,
-            decode.prompt_length,
+            decode.kv_offsets,
+            decode.prompt_length + decode.suffix_length,
             decode.block_tables,
-            return_lse=True,
         )
-        prefix_lse = _packed_lse(query, prefix_lse)
-        packed_key, packed_value = (
-            part[:, : decode.suffix_length].flatten(0, 1).contiguous() for part in suffix.unbind(0)
-        )
-        suffix_output, suffix_lse = self._attend(
-            query,
-            packed_key,
-            packed_value,
-            torch.empty_like(output),
-            decode.query_offsets,
-            decode.suffix_offsets,
-            decode.suffix_length,
-            return_lse=True,
-        )
-        suffix_lse = _packed_lse(query, suffix_lse)
-        total_lse = torch.logaddexp(prefix_lse, suffix_lse)
-        merged = (
-            prefix_output.float() * (prefix_lse - total_lse).exp()
-            + suffix_output.float() * (suffix_lse - total_lse).exp()
-        )
-        output.copy_(merged.masked_fill_(~active, 0))
-        return output
+        return result.masked_fill_(~active, 0)

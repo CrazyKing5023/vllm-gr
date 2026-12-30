@@ -148,7 +148,9 @@ class MLUGRModelRunner(MLUModelRunner):
                 layers, width=gr.beam_max_width, max_prompt_length=self.model_config.max_model_len
             )
         else:
-            self._gr_attention_execution = MLUBeamKVPool(layers, width=gr.beam_max_width)
+            self._gr_attention_execution = MLUBeamKVPool(
+                layers, width=gr.beam_max_width, max_prompt_length=self.model_config.max_model_len
+            )
         if gr.beam_graph_enabled:
             from .decode_graph import MLUBeamDecodeGraph
 
@@ -222,8 +224,10 @@ class MLUGRModelRunner(MLUModelRunner):
     def _prefill_logits(
         self, owner: _BeamOwner, scheduled, original, *args, **kwargs
     ) -> torch.Tensor:
+        from vllm_gr.v1.attention.backends.beam_attn_mlu import mlu_beam_prefill
+
         graph = self._gr_prefill_graph
-        with graph.wrap(self.model) if graph is not None else nullcontext():
+        with mlu_beam_prefill(), graph.wrap(self.model) if graph is not None else nullcontext():
             result = original(self, scheduled, *args, **kwargs)
         native = self.execute_model_state
         self.execute_model_state = None

@@ -81,6 +81,8 @@ class MLUGRWorker(MLUWorker):
                 self.model_config.get_num_kv_heads(self.vllm_config.parallel_config),
                 self.model_config.get_head_size(),
                 self.model_config.dtype,
+                block_size=next(iter(specs.values())).block_size,
+                max_prompt_length=self.model_config.max_model_len,
             )
         available -= workspace
         if available <= 0:

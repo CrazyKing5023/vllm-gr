@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import sys
+from dataclasses import dataclass
+from enum import Enum
 from runpy import run_path
 from types import ModuleType, SimpleNamespace
 from typing import Any
@@ -19,13 +21,37 @@ from tests.helpers.paths import REPO_ROOT
 pytestmark = [pytest.mark.l1, pytest.mark.cpu_test]
 
 
+class InferMode(Enum):
+    DECODE_ONLY = 1
+    PREFILL_ONLY = 2
+
+
+class _MetadataBuilder:
+    def build(self, common_prefix_len: int, metadata: object, fast_build: bool) -> object:
+        return metadata
+
+
+@dataclass(frozen=True)
+class _Metadata:
+    infer_mode: InferMode = InferMode.DECODE_ONLY
+    num_reqs: int = 1
+    num_actual_tokens: int = 1
+    max_query_len: int = 1
+    max_seq_len: int = 33
+    causal: bool = True
+
+
 def _attention_module(monkeypatch: pytest.MonkeyPatch, **ops: object) -> dict[str, Any]:
     vendor = ModuleType("vllm_mlu")
     setattr(vendor, "_mlu_ops", SimpleNamespace(**ops))
     attention = ModuleType("vllm_mlu.v1.attention.backends.tmo_flash_attn")
     setattr(attention, "TMOFlashAttentionBackend", object)
     setattr(attention, "TMOFlashAttentionImpl", object)
+    setattr(attention, "TMOFlashAttentionMetadataBuilder", _MetadataBuilder)
+    utils = ModuleType("vllm_mlu.v1.attention.backends.utils")
+    setattr(utils, "MLUInferMode", InferMode)
     with monkeypatch.context() as context:
+        context.setitem(sys.modules, utils.__name__, utils)
         context.setitem(sys.modules, vendor.__name__, vendor)
         context.setitem(sys.modules, attention.__name__, attention)
         return run_path(str(REPO_ROOT / "vllm_gr/v1/attention/backends/beam_attn_mlu.py"))
@@ -42,7 +68,7 @@ def _synthetic_pool(monkeypatch: pytest.MonkeyPatch) -> Any:
             key=torch.full((3, 1, 4, 2), float(i + 1)),
             value=torch.full((3, 1, 4, 2), float(i + 3)),
         )
-    return namespace["MLUBeamKVPool"](layers, width=4)
+    return namespace["MLUBeamKVPool"](layers, width=4, max_prompt_length=12)
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
@@ -84,34 +110,33 @@ def test_mlu_reorder_copies_snapshot_and_reset_keeps_paged_prefix(
         torch.testing.assert_close(layer.paged_value, value, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize(  # type: ignore[misc]
-    ("paged", "lse_dtype", "expected_value", "expected_calls"),
-    [
-        pytest.param(True, None, 1.0, [False], id="paged-output-only"),
-        pytest.param(False, torch.float32, 2.0, [True, True], id="split-fp32-lse"),
-        pytest.param(False, torch.bfloat16, None, [True], id="split-rejects-bf16-lse"),
-    ],
-)
-def test_decode_requests_lse_only_for_split_attention(
+def test_cached_prefill_preserves_native_metadata_outside_gr_scope(
     monkeypatch: pytest.MonkeyPatch,
-    paged: bool,
-    lse_dtype: torch.dtype | None,
-    expected_value: float | None,
-    expected_calls: list[bool],
 ) -> None:
-    def fake_flash_attention(
-        *,
-        q: torch.Tensor,
-        out: torch.Tensor,
-        block_tables: torch.Tensor | None,
-        return_lse: bool,
-        **_: Any,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
-        out.fill_(1.0 if block_tables is not None else 3.0)
-        if not return_lse:
-            return out
-        lse = None if lse_dtype is None else torch.zeros((q.shape[1], q.shape[0]), dtype=lse_dtype)
-        return out, lse
+    namespace = _attention_module(monkeypatch)
+    builder = namespace["MLUBeamAttentionBackend"].get_builder_cls()()
+    cached = _Metadata()
+    cold = _Metadata(max_seq_len=1)
+    multiple_queries = _Metadata(num_actual_tokens=2, max_query_len=2)
+    assert builder.build(0, cached) is cached
+    with namespace["mlu_beam_prefill"]():
+        prepared = builder.build(0, cached)
+        assert prepared.infer_mode is InferMode.PREFILL_ONLY
+        assert not prepared.causal
+        assert prepared.max_seq_len == 33
+        assert builder.build(0, cold) is cold
+        assert builder.build(0, multiple_queries) is multiple_queries
+    assert builder.build(0, cached) is cached
+    assert cached.infer_mode is InferMode.DECODE_ONLY
+    assert cached.causal
+
+
+@pytest.mark.parametrize("paged", [False, True])  # type: ignore[misc]
+def test_decode_normalizes_prefix_and_private_tail_together(
+    monkeypatch: pytest.MonkeyPatch, paged: bool
+) -> None:
+    def fake_flash_attention(*, out: torch.Tensor, **_: Any) -> torch.Tensor:
+        return out.fill_(1.0)
 
     flash_attention = Mock(side_effect=fake_flash_attention)
     namespace = _attention_module(monkeypatch, flash_attention=flash_attention)
@@ -119,27 +144,29 @@ def test_decode_requests_lse_only_for_split_attention(
     impl.num_heads = impl.num_kv_heads = 1
     impl.head_size = 2
     impl.scale = 1.0
-    cache = torch.zeros((2, 1, 4, 2), dtype=torch.bfloat16)
+    cache = torch.arange(16, dtype=torch.bfloat16).reshape(2, 1, 4, 2)
     impl.get_beam_prefix_cache = lambda layer: (cache, cache)
     layer = SimpleNamespace(layer_name="layer", impl=impl)
     layers = {layer.layer_name: layer}
-    block_ids = torch.tensor([0], dtype=torch.int32)
+    block_ids = torch.tensor([1, 0], dtype=torch.int32)
     if paged:
-        pool = namespace["MLUPagedBeamKVPool"](layers, width=2, max_prompt_length=4)
-        pool.prepare_prompt(block_ids, 4)
+        pool = namespace["MLUPagedBeamKVPool"](layers, width=2, max_prompt_length=5)
+        pool.prepare_prompt(block_ids, 5)
     else:
-        pool = namespace["MLUBeamKVPool"](layers, width=2)
-    inputs = torch.ones((2, 1, 2), dtype=torch.bfloat16)
+        pool = namespace["MLUBeamKVPool"](layers, width=2, max_prompt_length=5)
+    inputs = torch.tensor([[[20, 21]], [[22, 23]]], dtype=torch.bfloat16)
     output = torch.empty_like(inputs)
     active = torch.tensor([True, False])
-    with pool.decode(block_ids, 4, active, 1):
-        if expected_value is None:
-            with pytest.raises(RuntimeError, match="packed FP32 log-sum-exp"):
-                impl.forward(layer, inputs, inputs, inputs, cache, None, output)
-        else:
-            result = impl.forward(layer, inputs, inputs, inputs, cache, None, output)
-            expected = torch.tensor(
-                [[[expected_value, expected_value]], [[0, 0]]], dtype=output.dtype
-            )
-            torch.testing.assert_close(result, expected, rtol=0, atol=0)
-    assert [call.kwargs["return_lse"] for call in flash_attention.call_args_list] == expected_calls
+    with pool.decode(block_ids, 5, active, 1):
+        result = impl.forward(layer, inputs, inputs, inputs, cache, None, output)
+    torch.testing.assert_close(result, torch.tensor([[[1, 1]], [[0, 0]]], dtype=output.dtype))
+    flash_attention.assert_called_once()
+    call = flash_attention.call_args.kwargs
+    assert call["return_lse"] is False
+    assert call["max_seq_len_kv"] == 6
+    assert call["cu_seq_lens_kv"].tolist() == [0, 6, 12]
+    shared, tail = call["block_tables"][0].tolist()
+    assert call["block_tables"][1, 0] == shared
+    assert call["block_tables"][1, 1] != tail
+    assert call["k"][shared, 0].tolist() == [[8, 9], [10, 11], [12, 13], [14, 15]]
+    assert call["k"][tail, 0, :2].tolist() == [[0, 1], [20, 21]]

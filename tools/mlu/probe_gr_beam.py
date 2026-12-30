@@ -716,8 +716,8 @@ def run(model, directory, *, check_reference, exercise_failure=False, profile=DE
     assert prefill[2]["prompt_block_ids"][0] == prefill[3]["prompt_block_ids"][0], prefill
     cold, cached, *replayed = records[2:]
     tolerance = SCORE_TOLERANCE[profile.name]
-    # Cold Prefill and a cache hit use different BF16 native Attention paths.
-    # Qualify both against full-vocabulary scores and check tighter replay on hits.
+    # Qualify both native Prefill paths against full-vocabulary scores and
+    # check tighter replay on recurring hits.
     cache_audit = _compare_scores(
         dict(zip(cold["sequences"], cold["scores"], strict=True)),
         cached,
