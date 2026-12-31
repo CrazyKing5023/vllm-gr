@@ -27,6 +27,7 @@ class _Engine:
         self.geometry: dict[str, dict[str, int]] = {}
         self.generation = 0
         self.fallback: Counter[str] = Counter()
+        self.paged_decode = True
         self.output_processor = SimpleNamespace(
             request_states={}, external_req_ids={}, has_unfinished_requests=lambda: False
         )
@@ -79,10 +80,11 @@ class _Engine:
             "owner_released": True,
             "native_requests": [],
             "pending_sample": False,
-            "paged_decode": True,
+            "paged_decode": self.paged_decode,
             "graph": self.graph(),
         }
         self.events, self.geometry = [], {}
+        self.paged_decode = True
         return (trace,)
 
 
@@ -91,6 +93,15 @@ class _Engine:
     [
         (None, ""),
         ("active-order", "active_cancel"),
+        ("primary-warm-order", "primary prompt cache hit"),
+        ("primary-warm-score", "primary prompt cache hit"),
+        ("primary-warm-within-bf16", ""),
+        ("normal-uses-cache", "primary prompt cache hit cold prefill"),
+        ("alternate-uses-cache", "alternate prompt cache hit cold prefill"),
+        ("eager-uses-cache", "eager alternate prompt cache hit cold prefill"),
+        ("primary-warm-no-cache", "primary prompt cache hit warm prefill"),
+        ("stale-prefill", "after_stale"),
+        ("stale-mode", "after_stale"),
         ("stale-order", "after_stale"),
         ("stale-score", "after_stale"),
         ("alternate-cached-original", "alternate prompt cache hit"),
@@ -173,6 +184,20 @@ def test_mocked_lifecycle_run_checks_runtime_results(
     def serve(engine: _Engine, *_: Any) -> Any:
         async def stream(prompt: dict[str, list[int]], label: str, params: Any) -> Any:
             session = f"{label}-session"
+            first_token = prompt["prompt_token_ids"][0]
+            false_cold_hits = {
+                "normal-uses-cache": "normal",
+                "alternate-uses-cache": "different_prompt_replay",
+                "eager-uses-cache": "different_prompt_eager",
+            }
+            if failure is not None and false_cold_hits.get(failure) == label:
+                engine.seen.add(first_token)
+            if failure == "primary-warm-no-cache" and label == "warm_control":
+                engine.seen.discard(first_token)
+            if failure == "stale-prefill" and label == "after_stale":
+                engine.seen.discard(first_token)
+            if failure == "stale-mode" and label == "after_stale":
+                engine.paged_decode = False
             engine.geometry[session] = engine.request(
                 prompt,
                 prefill_fallback=failure == "concurrent-fallback"
@@ -189,8 +214,10 @@ def test_mocked_lifecycle_run_checks_runtime_results(
             follows_stale = label in {"after_stale", "concurrent_original"}
             if failure == "stale-order" and follows_stale:
                 ranked.reverse()
-            first_token = prompt["prompt_token_ids"][0]
             cached = bool(engine.geometry[session]["cached_tokens"])
+            primary_warm = first_token == 1 and cached
+            if failure == "primary-warm-order" and primary_warm:
+                ranked.reverse()
             if failure == "alternate-cached-original" and first_token == 2:
                 if cached:
                     first_token = 1
@@ -199,6 +226,10 @@ def test_mocked_lifecycle_run_checks_runtime_results(
             offset: float = first_token + (
                 100 if failure == "compaction-both" and params.result_width == 2 else 0
             )
+            if primary_warm and failure == "primary-warm-score":
+                offset += 20
+            if primary_warm and failure == "primary-warm-within-bf16":
+                offset += 0.125
             if failure == "stale-score" and follows_stale:
                 offset += 20
             if failure == "alternate-cache-within-bf16" and first_token == 2 and cached:
@@ -245,13 +276,14 @@ def test_mocked_lifecycle_run_checks_runtime_results(
     )
 
     def exercise() -> Any:
+        graphs = failure not in {"normal-uses-cache", "alternate-uses-cache"}
         return asyncio.run(
             run(
                 tmp_path,
                 tmp_path,
                 case="lifecycle",
-                decode_graph=True,
-                prefill_graph=True,
+                decode_graph=graphs,
+                prefill_graph=graphs,
                 paged_decode=True,
                 profile_name="onerec",
             )
@@ -263,6 +295,8 @@ def test_mocked_lifecycle_run_checks_runtime_results(
     else:
         report = exercise()
         assert report["status"] == "passed"
+        primary_delta = 0.125 if failure == "primary-warm-within-bf16" else 0.0
+        assert report["warm_control"]["cold_score_max_abs_error"] == primary_delta
         assert report["active_cancel"]["recovery"]["warm_score_max_abs_error"] == 0.0
         assert report["after_stale_receipt"]["warm_score_max_abs_error"] == 0.0
         replay = report["different_prompt_replay"]

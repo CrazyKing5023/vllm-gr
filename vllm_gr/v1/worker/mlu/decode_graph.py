@@ -57,14 +57,7 @@ class MLUBeamDecodeGraph:
         suffix_length: int,
     ) -> torch.Tensor:
         by_suffix = self._entries.get(prompt_length)
-        if by_suffix is None:
-            if len(self._entries) == _MAX_PROMPT_LENGTHS:
-                torch.mlu.current_stream(self._device).synchronize()
-                self._release(next(iter(self._entries)))
-                self._evictions += 1
-            by_suffix = self._entries[prompt_length] = {}
-        self._entries.move_to_end(prompt_length)
-        entry = by_suffix.get(suffix_length)
+        entry = by_suffix.get(suffix_length) if by_suffix is not None else None
         if entry is None:
             # Warm the native kernels first. Both calls write the same current
             # suffix slot and leave the prior suffix and native KV pages intact.
@@ -85,15 +78,25 @@ class MLUBeamDecodeGraph:
                     static_active_rows,
                     suffix_length,
                 )
-            entry = by_suffix[suffix_length] = _DecodeReplay(
+            entry = _DecodeReplay(
                 graph, static_ids, static_positions, static_blocks, static_active_rows, hidden
             )
+            if by_suffix is None:
+                # Keep existing captures available until the new shape is ready.
+                if len(self._entries) == _MAX_PROMPT_LENGTHS:
+                    torch.mlu.current_stream(self._device).synchronize()
+                    self._release(next(iter(self._entries)))
+                    self._evictions += 1
+                self._entries[prompt_length] = {suffix_length: entry}
+            else:
+                by_suffix[suffix_length] = entry
             self._captures += 1
         else:
             entry.input_ids.copy_(input_ids)
             # Position is a function of the exact prompt length and suffix key.
             entry.prompt_blocks.copy_(prompt_blocks)
             entry.active_rows.copy_(active_rows)
+        self._entries.move_to_end(prompt_length)
         entry.graph.replay()
         self._replayed[prompt_length, suffix_length] += 1
         self._replays += 1

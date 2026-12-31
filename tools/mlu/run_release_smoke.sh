@@ -59,10 +59,6 @@ auto_kv_budget=${MLU_SMOKE_AUTO_KV_BUDGET:-0}
 case "$auto_kv_budget" in
   0) ;;
   1)
-    if [[ $paged_decode != 1 ]]; then
-      echo "MLU_SMOKE_AUTO_KV_BUDGET requires paged Decode" >&2
-      exit 2
-    fi
     # A reused startup plan supplies an explicit KV budget and skips profiling.
     export MLU_SMOKE_AUTO_KV_BUDGET=1 VLLM_ENABLE_STARTUP_PLAN=0 VLLM_LOGGING_LEVEL=INFO
     ;;
@@ -134,17 +130,22 @@ PY
 
 run_probe installed_origin probe_gr_startup.py --installed-origin-only
 run_logged environment vllm check-env --gr
+# Older Bash versions apply nounset to empty arrays without an expansion guard.
 if [[ $profile == onerec && $width == 4 && $mode == eager ]]; then
-  run_probe startup probe_gr_startup.py "${startup[@]}"
+  run_probe startup probe_gr_startup.py ${startup[@]+"${startup[@]}"}
 fi
-run_probe offline probe_gr_beam.py "${options[@]}" "${catalog[@]}" "${execution[@]}" "${reference[@]}" --exercise-failure
-run_probe http probe_gr_beam_http.py "${options[@]}" "${catalog[@]}" "${execution[@]}" --offline-report "$output/offline.json" --gr-cli
+run_probe offline probe_gr_beam.py "${options[@]}" \
+  ${catalog[@]+"${catalog[@]}"} ${execution[@]+"${execution[@]}"} \
+  ${reference[@]+"${reference[@]}"} --exercise-failure
+run_probe http probe_gr_beam_http.py "${options[@]}" \
+  ${catalog[@]+"${catalog[@]}"} ${execution[@]+"${execution[@]}"} \
+  --offline-report "$output/offline.json" --gr-cli
 if [[ $width == 4 ]]; then
   lifecycle_case=lifecycle
   if [[ $mode == eager ]]; then
     lifecycle_case=all
   fi
-  run_probe lifecycle probe_gr_beam_lifecycle.py --profile "$profile" "${catalog[@]}" "${execution[@]}" --case "$lifecycle_case"
+  run_probe lifecycle probe_gr_beam_lifecycle.py --profile "$profile" ${catalog[@]+"${catalog[@]}"} ${execution[@]+"${execution[@]}"} --case "$lifecycle_case"
 fi
 
 python3 - "$profile" "$width" "$mode" "$paged_decode" "$auto_kv_budget" "${MLU_IMAGE_DIGEST:-}" <<'PY'
@@ -159,12 +160,13 @@ reports = {path.stem: path.name for path in sorted(Path(".").glob("*.json"))}
 offline = json.loads(Path(reports["offline"]).read_text())
 reserved_workspace_bytes = None
 if auto_kv_budget == "1":
+    kv_mode = "paged" if paged_decode == "1" else "split"
     reservation = re.search(
-        r"Reserved ([1-9][0-9]*) bytes from native KV memory for paged Beam Decode",
+        rf"Reserved ([1-9][0-9]*) bytes from native KV memory for {kv_mode} Beam Decode",
         Path("offline.log").read_text(),
     )
     if reservation is None:
-        raise SystemExit("No paged Beam workspace reservation recorded in offline.log")
+        raise SystemExit(f"No {kv_mode} Beam workspace reservation recorded in offline.log")
     reserved_workspace_bytes = int(reservation.group(1))
     workspace_bytes = offline["requests"][0]["trace"]["device_memory"]["private_kv_bytes"]
     if reserved_workspace_bytes != workspace_bytes:

@@ -32,6 +32,7 @@ from probe_gr_beam import (
 from probe_gr_beam_lifecycle_checks import (
     check_admission_decode_replays,
     check_cancellation_recovery,
+    check_cold_warm_scores,
     check_compacted_scores,
     check_online_paths,
     check_ranked_scores,
@@ -511,7 +512,9 @@ def _check_prefill_lifecycle(report, prompt_length):
     assert prefill["captures"] == 2 and not prefill["evictions"], prefill
 
 
-async def _check_different_prompt_replay(report, args, model, profile, prompt, params, expected):
+async def _check_different_prompt_replay(
+    report, args, model, profile, prompt, params, expected, prompt_length
+):
     replay = report["different_prompt_replay"]
     warm = replay["warm"]
     prefill_graph = report["prefill_graph"]
@@ -528,17 +531,19 @@ async def _check_different_prompt_replay(report, args, model, profile, prompt, p
         await engine.collective_rpc("lifecycle_probe_begin")
         serving = _serving(engine, model, report["profile"])
         eager = await _online_success(serving, prompt, params, expected, "different_prompt_eager")
-        check_replay_output(replay, eager, paged_decode=paged_decode)
         eager_warm = await _online_success(
             serving, prompt, params, expected, "different_prompt_eager_warm"
         )
-        check_replay_output(warm, eager_warm, paged_decode=paged_decode)
-        warm["eager_cold_score_max_abs_error"] = check_ranked_scores(
-            eager_warm,
+        warm["eager_cold_score_max_abs_error"] = check_cold_warm_scores(
             eager,
+            eager_warm,
             "eager alternate prompt cache hit",
+            prompt_length=prompt_length,
+            block_size=BLOCK_SIZE,
             tolerance=SCORE_TOLERANCE[report["profile"]],
         )
+        check_replay_output(replay, eager, paged_decode=paged_decode)
+        check_replay_output(warm, eager_warm, paged_decode=paged_decode)
         for width, trial in replay["compacted"].items():
             compact = await _online_success(
                 serving,
@@ -670,6 +675,7 @@ async def run(
         )
         alternate_text = "The weather forecast calls for heavy rain over the weekend. "
     prompt = tokens_input(prompt_ids)
+    prompt_length = len(prompt_ids) + int(params.begin_token is not None)
     alternate_prompt = None
     check_replay = decode_graph
     if check_replay or profile_name == "onerec":
@@ -712,6 +718,14 @@ async def run(
             report["normal"] = await _online_success(serving, prompt, params, expected, "normal")
             assert report["normal"]["paged_decode"] == paged_decode
             warm = await _online_success(serving, prompt, params, expected, "warm_control")
+            warm["cold_score_max_abs_error"] = check_cold_warm_scores(
+                report["normal"],
+                warm,
+                "primary prompt cache hit",
+                prompt_length=prompt_length,
+                block_size=BLOCK_SIZE,
+                tolerance=SCORE_TOLERANCE[profile_name],
+            )
             report["warm_control"] = warm
             for waiting in (True, False):
                 cancelled = await _cancel(
@@ -734,7 +748,7 @@ async def run(
             report["admission"] = await _direct_admission(serving, prompt, params, warm)
             report["stale_receipt"] = await _stale_receipt(serving, prompt, params)
             recovery = await _online_success(serving, prompt, params, expected, "after_stale")
-            recovery["warm_score_max_abs_error"] = check_ranked_scores(
+            recovery["warm_score_max_abs_error"] = check_cancellation_recovery(
                 recovery, warm, "after_stale"
             )
             report["after_stale_receipt"] = recovery
@@ -745,10 +759,12 @@ async def run(
                 alternate_warm = await _online_success(
                     serving, alternate_prompt, params, expected, "alternate_warm"
                 )
-                alternate_warm["cold_score_max_abs_error"] = check_ranked_scores(
-                    alternate_warm,
+                alternate_warm["cold_score_max_abs_error"] = check_cold_warm_scores(
                     alternate,
+                    alternate_warm,
                     "alternate prompt cache hit",
+                    prompt_length=prompt_length,
+                    block_size=BLOCK_SIZE,
                     tolerance=SCORE_TOLERANCE[profile_name],
                 )
                 concurrent_baseline = alternate_warm["graph"]
@@ -784,13 +800,12 @@ async def run(
                         )
                     report["concurrent"] = concurrent
         report["normal_shutdown"] = _stopped(processes, fatal=False)
-        prompt_length = len(prompt_ids) + int(params.begin_token is not None)
         _check_graph_lifecycle(report, prompt_length, enabled=decode_graph)
         if prefill_graph:
             _check_prefill_lifecycle(report, prompt_length)
         if check_replay:
             await _check_different_prompt_replay(
-                report, args, model, profile, alternate_prompt, params, expected
+                report, args, model, profile, alternate_prompt, params, expected, prompt_length
             )
     if case == "lifecycle":
         return {"status": "passed", **report}

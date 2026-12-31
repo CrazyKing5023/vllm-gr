@@ -32,6 +32,18 @@ def check_ranked_scores(observed, reference, label, *, tolerance=SCORE_TOLERANCE
     return error
 
 
+def check_cold_warm_scores(cold, warm, label, *, prompt_length, block_size, tolerance):
+    cached_tokens = (prompt_length - 1) // block_size * block_size
+    expected_cold = {"scheduled_tokens": prompt_length, "cached_tokens": 0}
+    expected_warm = {
+        "scheduled_tokens": prompt_length - cached_tokens,
+        "cached_tokens": cached_tokens,
+    }
+    assert cold["prefill"] == expected_cold, (f"{label} cold prefill", cold["prefill"])
+    assert warm["prefill"] == expected_warm, (f"{label} warm prefill", warm["prefill"])
+    return check_ranked_scores(warm, cold, label, tolerance=tolerance)
+
+
 def check_cancellation_recovery(recovery, warm, label):
     assert recovery["prefill"] == warm["prefill"], (label, recovery, warm)
     assert recovery["paged_decode"] == warm["paged_decode"], (label, recovery, warm)

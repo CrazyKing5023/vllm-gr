@@ -26,6 +26,7 @@ from tests.helpers.paths import REPO_ROOT
 from tools.mlu.probe_gr_beam_lifecycle_checks import (
     check_admission_decode_replays,
     check_cancellation_recovery,
+    check_cold_warm_scores,
     check_compacted_scores,
     check_online_paths,
     check_ranked_scores,
@@ -48,6 +49,32 @@ def _probe_functions(filename: str, names: tuple[str, ...], **scope: Any) -> dic
     # Exercise the probe functions with assertions enabled and no device imports.
     exec(compile(ast.Module(body=body, type_ignores=[]), str(path), "exec"), scope)  # noqa: S102
     return scope
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("prompt_length", "cached_tokens"), [(16, 0), (17, 16), (33, 32)]
+)
+def test_cold_warm_prefill_requires_a_final_query(prompt_length: int, cached_tokens: int) -> None:
+    paths = [(1, 2, 3)]
+    cold = {
+        "paths": paths,
+        "scores": [-2.0],
+        "prefill": {"scheduled_tokens": prompt_length, "cached_tokens": 0},
+    }
+    warm = {
+        "paths": paths,
+        "scores": [-2.0],
+        "prefill": {
+            "scheduled_tokens": prompt_length - cached_tokens,
+            "cached_tokens": cached_tokens,
+        },
+    }
+    assert (
+        check_cold_warm_scores(
+            cold, warm, "cache boundary", prompt_length=prompt_length, block_size=16, tolerance=0.20
+        )
+        == 0
+    )
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]

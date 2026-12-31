@@ -353,19 +353,26 @@ def test_graph_release_smoke_rejects_checkout_imports(
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
-    ("automatic", "logged_workspace", "success"),
+    ("width", "paged", "automatic", "logged_mode", "logged_workspace", "success"),
     [
-        (False, None, True),
-        (True, 2048, True),
-        (True, None, False),
-        (True, 0, False),
-        (True, 4096, False),
+        pytest.param(4, True, False, "paged", None, True, id="explicit-kv"),
+        pytest.param(4, True, True, "paged", 2048, True, id="paged-reservation"),
+        pytest.param(4, True, True, "paged", None, False, id="missing-reservation"),
+        pytest.param(4, True, True, "paged", 0, False, id="zero-reservation"),
+        pytest.param(4, True, True, "paged", 4096, False, id="wrong-size"),
+        pytest.param(4, False, True, "split", 2048, True, id="split-w4"),
+        pytest.param(32, False, True, "split", 2048, True, id="split-w32"),
+        pytest.param(128, False, True, "split", 2048, True, id="split-w128"),
+        pytest.param(32, False, True, "paged", 2048, False, id="wrong-mode"),
     ],
 )
 def test_release_smoke_validates_automatic_workspace_reservation(
     tmp_path: Path,
     smoke_wheel_site: Path,
+    width: int,
+    paged: bool,
     automatic: bool,
+    logged_mode: str,
     logged_workspace: int | None,
     success: bool,
 ) -> None:
@@ -398,12 +405,13 @@ def test_release_smoke_validates_automatic_workspace_reservation(
     if logged_workspace is not None:
         marker = (
             f"INFO Worker Reserved {logged_workspace} bytes from native KV memory "
-            "for paged Beam Decode"
+            f"for {logged_mode} Beam Decode"
         )
         offline_script = f"print({marker!r})\n" + offline_script
     if automatic:
         offline_script = (
             "import os\n"
+            "assert os.environ.get('MLU_SMOKE_AUTO_KV_BUDGET') == '1'\n"
             "assert os.environ.get('VLLM_ENABLE_STARTUP_PLAN') == '0'\n"
             "assert os.environ.get('VLLM_LOGGING_LEVEL') == 'INFO'\n" + offline_script
         )
@@ -420,7 +428,7 @@ def test_release_smoke_validates_automatic_workspace_reservation(
             str(tools / "run_release_smoke.sh"),
             "onerec",
             str(tmp_path),
-            "4",
+            str(width),
             str(reports),
             str(catalog),
         ],
@@ -429,8 +437,8 @@ def test_release_smoke_validates_automatic_workspace_reservation(
             **os.environ,
             "PATH": f"{binary_dir}{os.pathsep}{os.environ.get('PATH', os.defpath)}",
             "PYTHONPATH": str(smoke_wheel_site),
-            "MLU_SMOKE_GRAPH_MODE": "decode",
-            "MLU_SMOKE_PAGED_DECODE": "1",
+            "MLU_SMOKE_GRAPH_MODE": "decode" if width == 4 else "eager",
+            "MLU_SMOKE_PAGED_DECODE": str(int(paged)),
             "MLU_SMOKE_AUTO_KV_BUDGET": str(int(automatic)),
             "MLU_SMOKE_FUNCTIONAL_ONLY": "0",
             "VLLM_ENABLE_STARTUP_PLAN": "1",
@@ -446,6 +454,8 @@ def test_release_smoke_validates_automatic_workspace_reservation(
     if success:
         assert result.returncode == 0, result.stderr
         report = json.loads(summary.read_text())
+        assert report["width"] == width
+        assert report["paged_decode"] is paged
         assert report["automatic_kv_budget"] is automatic
         assert report["reserved_workspace_bytes"] == logged_workspace
     else:
