@@ -91,6 +91,10 @@ class _Engine:
     [
         (None, ""),
         ("active-order", "active_cancel"),
+        ("stale-order", "after_stale"),
+        ("stale-score", "after_stale"),
+        ("alternate-cached-original", "alternate prompt cache hit"),
+        ("alternate-cache-within-bf16", ""),
         ("compaction-both", "eager top-2"),
         ("admission-d2", "bad_width"),
         ("concurrent-fallback", "changed_metadata"),
@@ -113,6 +117,7 @@ def test_mocked_lifecycle_run_checks_runtime_results(
         "probe_gr_beam": {
             "BLOCK_SIZE": 16,
             "PUBLIC_VIDEO_SIDS": [("a", "b", "c")] * 2,
+            "SCORE_TOLERANCE": {"onerec": 0.2},
             "SID_BEGIN": "begin",
             "SID_END": "end",
             "WIDTH": 4,
@@ -181,9 +186,23 @@ def test_mocked_lifecycle_run_checks_runtime_results(
             ranked = paths[: params.result_width]
             if failure == "active-order" and label == "after_active_cancel":
                 ranked.reverse()
-            offset = prompt["prompt_token_ids"][0] + (
+            follows_stale = label in {"after_stale", "concurrent_original"}
+            if failure == "stale-order" and follows_stale:
+                ranked.reverse()
+            first_token = prompt["prompt_token_ids"][0]
+            cached = bool(engine.geometry[session]["cached_tokens"])
+            if failure == "alternate-cached-original" and first_token == 2:
+                if cached:
+                    first_token = 1
+                else:
+                    ranked.reverse()
+            offset: float = first_token + (
                 100 if failure == "compaction-both" and params.result_width == 2 else 0
             )
+            if failure == "stale-score" and follows_stale:
+                offset += 20
+            if failure == "alternate-cache-within-bf16" and first_token == 2 and cached:
+                offset += 0.125
             outputs = [
                 SimpleNamespace(
                     token_ids=path, cumulative_logprob=-offset - index, finish_reason="length"
@@ -238,11 +257,16 @@ def test_mocked_lifecycle_run_checks_runtime_results(
             )
         )
 
-    if failure:
+    if message:
         with pytest.raises(AssertionError, match=message):
             exercise()
     else:
         report = exercise()
         assert report["status"] == "passed"
         assert report["active_cancel"]["recovery"]["warm_score_max_abs_error"] == 0.0
-        assert report["different_prompt_replay"]["compacted"][2]["paths"] == paths
+        assert report["after_stale_receipt"]["warm_score_max_abs_error"] == 0.0
+        replay = report["different_prompt_replay"]
+        expected_delta = 0.125 if failure == "alternate-cache-within-bf16" else 0.0
+        assert replay["warm"]["cold_score_max_abs_error"] == expected_delta
+        assert replay["warm"]["eager_cold_score_max_abs_error"] == expected_delta
+        assert replay["compacted"][2]["paths"] == paths

@@ -14,7 +14,7 @@ def check_online_paths(paths, expected, result_width, label):
     assert len(paths) == len(set(paths)) == count and set(paths) <= expected, (label, paths)
 
 
-def check_ranked_scores(observed, reference, label):
+def check_ranked_scores(observed, reference, label, *, tolerance=SCORE_TOLERANCE):
     assert observed["paths"] == reference["paths"], (label, observed, reference)
     scores, targets = observed["scores"], reference["scores"]
     assert len(scores) == len(targets) == len(observed["paths"]), (label, observed, reference)
@@ -28,7 +28,7 @@ def check_ranked_scores(observed, reference, label):
     error = max(
         (abs(score - target) for score, target in zip(scores, targets, strict=True)), default=0.0
     )
-    assert error <= SCORE_TOLERANCE, (label, error, observed, reference)
+    assert error <= tolerance, (label, error, observed, reference)
     return error
 
 

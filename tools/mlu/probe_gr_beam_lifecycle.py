@@ -19,6 +19,7 @@ from msgspec.structs import replace as replace_struct
 from probe_gr_beam import (
     BLOCK_SIZE,
     PUBLIC_VIDEO_SIDS,
+    SCORE_TOLERANCE,
     SID_BEGIN,
     SID_END,
     WIDTH,
@@ -352,9 +353,15 @@ async def _cancel(serving, prompt, params, work, *, waiting, gate_stage):
     return {"case": name, "session_id": session, "events": events, "graph": trace["graph"]}
 
 
-async def _direct_admission(serving, prompt, params, legal):
+async def _direct_admission(serving, prompt, params, warm):
     engine = serving.engine_client
     processor = BeamSearchInputProcessor(engine)
+    # EngineCore returns semantic tokens without the public OneRec boundaries.
+    paths = warm["paths"]
+    reference = {
+        "paths": [path[1:-1] for path in paths] if params.begin_token is not None else paths,
+        "scores": warm["scores"],
+    }
 
     async def request(label):
         return await processor.process_online_inputs(
@@ -408,8 +415,12 @@ async def _direct_admission(serving, prompt, params, legal):
         recovered = materialize_beam_result(await submit(valid))
         assert recovered.output is not None and recovered.failure is None, recovered
         (item,) = recovered.output.items
-        assert {sequence.token_ids for sequence in item.sequences} == legal, item
         assert all(sequence.finish_reason == "length" for sequence in item.sequences)
+        observed = {
+            "paths": [sequence.token_ids for sequence in item.sequences],
+            "scores": [sequence.cumulative_logprob for sequence in item.sequences],
+        }
+        score_error = check_ranked_scores(observed, reference, f"after_{label}")
         trace = await _idle_trace(engine)
         assert trace["events"][-1][:2] == ["retire", valid.batch_id]
         reports.append(
@@ -417,6 +428,7 @@ async def _direct_admission(serving, prompt, params, legal):
                 "case": label,
                 "message": result.failure.message,
                 "recovered": True,
+                "warm_score_max_abs_error": score_error,
                 "graph": trace["graph"],
             }
         )
@@ -521,6 +533,12 @@ async def _check_different_prompt_replay(report, args, model, profile, prompt, p
             serving, prompt, params, expected, "different_prompt_eager_warm"
         )
         check_replay_output(warm, eager_warm, paged_decode=paged_decode)
+        warm["eager_cold_score_max_abs_error"] = check_ranked_scores(
+            eager_warm,
+            eager,
+            "eager alternate prompt cache hit",
+            tolerance=SCORE_TOLERANCE[report["profile"]],
+        )
         for width, trial in replay["compacted"].items():
             compact = await _online_success(
                 serving,
@@ -713,17 +731,25 @@ async def run(
                 )
                 cancelled["recovery"] = recovery
                 report[label] = cancelled
-            report["admission"] = await _direct_admission(serving, prompt, params, legal)
+            report["admission"] = await _direct_admission(serving, prompt, params, warm)
             report["stale_receipt"] = await _stale_receipt(serving, prompt, params)
-            report["after_stale_receipt"] = await _online_success(
-                serving, prompt, params, expected, "after_stale"
+            recovery = await _online_success(serving, prompt, params, expected, "after_stale")
+            recovery["warm_score_max_abs_error"] = check_ranked_scores(
+                recovery, warm, "after_stale"
             )
+            report["after_stale_receipt"] = recovery
             if alternate_prompt is not None:
                 alternate = await _online_success(
                     serving, alternate_prompt, params, expected, "different_prompt_replay"
                 )
                 alternate_warm = await _online_success(
                     serving, alternate_prompt, params, expected, "alternate_warm"
+                )
+                alternate_warm["cold_score_max_abs_error"] = check_ranked_scores(
+                    alternate_warm,
+                    alternate,
+                    "alternate prompt cache hit",
+                    tolerance=SCORE_TOLERANCE[profile_name],
                 )
                 concurrent_baseline = alternate_warm["graph"]
                 if check_replay:

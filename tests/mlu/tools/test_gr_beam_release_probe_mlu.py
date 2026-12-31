@@ -28,6 +28,7 @@ from tools.mlu.probe_gr_beam_lifecycle_checks import (
     check_cancellation_recovery,
     check_compacted_scores,
     check_online_paths,
+    check_ranked_scores,
     check_replay_output,
     check_request_graph_replay,
     check_steady_replays,
@@ -235,6 +236,90 @@ def test_admission_checks_each_decode_step_in_every_recovery() -> None:
     first_replays["17:2"] = 4
     with pytest.raises(AssertionError, match="first rejection"):
         check_admission_decode_replays(before, admission, 17)
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("one_rec", "failure"),
+    [(True, None), (False, None), (True, "rank"), (True, "score")],
+    ids=("onerec-boundaries", "qwen-paths", "rank-swap", "score-shift"),
+)
+def test_direct_admission_checks_first_recovery_against_warm_control(
+    one_rec: bool, failure: str | None
+) -> None:
+    paths = [(1, 2, 3), (4, 5, 6)]
+    warm = {"paths": [(70, *path, 71) for path in paths] if one_rec else paths, "scores": [-1, -2]}
+    last_batch_id = ""
+
+    async def request(_: Any, online: tuple[Any, str, Any]) -> Any:
+        _, label, params = online
+        sampling = SimpleNamespace(max_tokens=params.max_tokens)
+        item = SimpleNamespace(
+            trie_id=0, item_index=0, request=SimpleNamespace(sampling_params=sampling)
+        )
+        return SimpleNamespace(
+            batch_id=label, items=(item,), beam_params=params, output_options=SimpleNamespace()
+        )
+
+    async def wait(batch_id: str, _: Any) -> Any:
+        nonlocal last_batch_id
+        last_batch_id = batch_id
+        if not batch_id.startswith("after_"):
+            return SimpleNamespace(
+                failure=SimpleNamespace(
+                    code="rejected", message="must equal constraint_table_v1 depth"
+                )
+            )
+        ranked = paths.copy()
+        offset = 0
+        if batch_id == "after_dynamic_widths":
+            if failure == "rank":
+                ranked.reverse()
+            if failure == "score":
+                offset = 20
+        sequences = [
+            SimpleNamespace(
+                token_ids=path, cumulative_logprob=-1 - i - offset, finish_reason="length"
+            )
+            for i, path in enumerate(ranked)
+        ]
+        return SimpleNamespace(
+            output=SimpleNamespace(items=(SimpleNamespace(sequences=sequences),)), failure=None
+        )
+
+    async def idle(_: Any) -> dict[str, Any]:
+        events = [["retire", last_batch_id]] if last_batch_id.startswith("after_") else []
+        return {"events": events, "graph": {}}
+
+    engine = SimpleNamespace(
+        submit_gr_session=AsyncMock(),
+        wait_gr_session=wait,
+        engine_core=SimpleNamespace(call_utility_async=AsyncMock(return_value=True)),
+    )
+    direct_admission = _probe_functions(
+        "probe_gr_beam_lifecycle.py",
+        ("_direct_admission",),
+        BeamSearchInputProcessor=lambda _: SimpleNamespace(process_online_inputs=request),
+        OnlineBeamSearchRequest=lambda *args: args,
+        replace_struct=lambda value, **changes: SimpleNamespace(**{**vars(value), **changes}),
+        materialize_beam_result=lambda value: value,
+        check_ranked_scores=check_ranked_scores,
+        asyncio=asyncio,
+        TIMEOUT=30,
+        ADMISSION_REJECTED_CODE="rejected",
+        _idle_trace=idle,
+    )["_direct_admission"]
+    serving = SimpleNamespace(engine_client=engine)
+    params = SimpleNamespace(begin_token="sid_begin" if one_rec else None, max_tokens=3)
+    if failure is None:
+        report = asyncio.run(direct_admission(serving, {}, params, warm))
+        assert len(report) == 8
+        assert all(
+            entry["recovered"] and entry["warm_score_max_abs_error"] == 0 for entry in report
+        )
+    else:
+        with pytest.raises(AssertionError, match="after_dynamic_widths"):
+            asyncio.run(direct_admission(serving, {}, params, warm))
+        assert last_batch_id == "after_dynamic_widths"
 
 
 @pytest.mark.parametrize("fallback", [False, True])  # type: ignore[misc]

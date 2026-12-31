@@ -164,7 +164,7 @@ patches:
   - tests/e2e/test_onerec_public_api_npu.py::test_onerec_npu_user_kv_graph_b1
   - tests/ascend/test_candidates.py
   - tests/contract/test_upstream_patch_contracts.py::test_core_hot_update_utility_contracts
-  - tests/contract/test_upstream_patch_contracts.py::test_pause_guard_accepts_legacy_native_signature
+  - tests/contract/test_upstream_patch_contracts.py::test_pause_guard_forwards_the_vendor_native_signature
   - tests/sidecar/test_management.py
   - tests/platforms/test_worker_readiness.py
   process_roles:
